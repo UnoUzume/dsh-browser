@@ -29,14 +29,16 @@ test('patched 0.3.0-rc.2 artifacts parse as ESM main/client and CJS preload', t 
   }
 })
 
-test('0.3.0-rc.2 apply and restore are byte-identical across client, main and preload', t => {
+for (const next of [false, true]) test(`0.3.0-rc.2 apply and restore are byte-identical across client, main and preload (${next ? 'NEXT' : 'official Desktop'})`, t => {
   const root = fs.mkdtempSync(join(tmpdir(), 'dsh-v030-rc2-apply-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const client = join(root, 'sidebar')
   const desktop = join(root, 'desktop')
   for (const directory of [join(client, 'lib'), join(desktop, 'lib')]) fs.mkdirSync(directory, { recursive: true })
   fs.writeFileSync(join(client, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-client-ui-sidebar-right', version: spec.version }))
-  fs.writeFileSync(join(desktop, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-desktop', version: spec.version }))
+  fs.writeFileSync(join(desktop, 'package.json'), JSON.stringify(next
+    ? { name: 'dsh-desktop-next', version: '2.0.28-next', dependencies: { '@deepseek-ai/dsh': spec.version } }
+    : { name: '@deepseek-ai/dsh-desktop', version: spec.version }))
   const files = {
     client: join(client, 'lib/client.js'),
     main: join(desktop, 'lib/main.js'),

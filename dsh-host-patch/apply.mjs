@@ -112,9 +112,15 @@ function packageTargets(root, io) {
   if (!io.existsSync(join(root, 'package.json')) && io.existsSync(join(root, 'electron-rs.json'))) return electronRsTargets(root, io)
   const manifest = JSON.parse(io.readFileSync(join(root, 'package.json'), 'utf8'))
   const packageSpecs = specs.filter(item => item.host === undefined)
-  const spec = packageSpecs.find(item => item.version === manifest.version)
+  // DSH NEXT versions the shell separately from the embedded Harness runtime. Select the patch
+  // by its exact @deepseek-ai/dsh dependency and map its desktop package to the upstream targets.
+  const next = manifest.name === 'dsh-desktop-next'
+  const embedded = next ? manifest.dependencies?.['@deepseek-ai/dsh'] : undefined
+  const dshVersion = next && typeof embedded === 'string' ? embedded : manifest.version
+  const packageName = next ? '@deepseek-ai/dsh-desktop' : manifest.name
+  const spec = packageSpecs.find(item => item.version === dshVersion)
   if (!spec) throw unsupported(`unsupported DSH version: ${String(manifest.version)} (supported: ${packageSpecs.map(item => item.version).join(', ')})`)
-  const targets = spec.targets.filter(item => item.packageName === manifest.name)
+  const targets = spec.targets.filter(item => item.packageName === packageName)
   if (targets.length === 0) throw new Error(`unsupported package: ${String(manifest.name)}`)
   return { version: spec.version, targets, native: spec.native === true }
 }
