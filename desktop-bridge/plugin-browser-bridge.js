@@ -910,19 +910,14 @@ async function dispatch(request, checkCurrent, hooks) {
     // Read-only NEXT/host shape diagnostics. No panel is placed, selected, focused or driven.
     if (shell === undefined) return { ok: true, shell: undefined, frame: 'none' }
     const script = `(() => {
-      const classes = (root) => Array.from(root.querySelectorAll('[class]')).map(node => String(node.className));
-      const unique = (list) => Array.from(new Set(list)).filter(name => /viewport|webview|browser|frame|native/i.test(name)).slice(0, 20);
-      const prefix = classes(document).map(name => (/([a-zA-Z0-9]+)_[a-zA-Z0-9]+/.exec(name) ?? [])[1]).filter(Boolean);
       return JSON.stringify({
         protocolVersion: globalThis.dshDesktop?.protocolVersion ?? null,
         desktopBrowserKeys: globalThis.dshDesktop?.browser === undefined ? null : Object.keys(globalThis.dshDesktop.browser),
+        nativeViewsProtocol: globalThis.dshDesktop?.browser?.nativeViews?.protocolVersion ?? null,
         clientHalf: typeof globalThis.__dshBuiltinBrowser === 'object' && globalThis.__dshBuiltinBrowser !== null,
         panels: document.querySelectorAll('[data-sidebar-right-session]').length,
         frames: Array.from(document.querySelectorAll('[data-sidebar-browser-frame]')).map(node => node.getAttribute('data-sidebar-browser-frame')),
         webviews: document.querySelectorAll('webview').length,
-        viewports: document.querySelectorAll('[class*="_viewport"]').length,
-        candidateClasses: unique(classes(document)),
-        classPrefixes: Array.from(new Set(prefix)).slice(0, 10),
         tabs: document.querySelectorAll('[role=tab]').length,
         browserApi: globalThis.dshDesktop?.browser === undefined ? null : Object.fromEntries(
           Object.entries(globalThis.dshDesktop.browser).map(([name, value]) => [name, {
