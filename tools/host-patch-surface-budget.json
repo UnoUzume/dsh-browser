@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "totals": {
+    "targets": 11,
+    "edits": 89,
+    "anchorBytes": 44634,
+    "replacementBytes": 111190,
+    "netAddedBytes": 66666
+  },
+  "specs": {
+    "rc3.json": {
+      "targets": 3,
+      "edits": 24,
+      "anchorBytes": 17409,
+      "replacementBytes": 34126,
+      "netAddedBytes": 16745
+    },
+    "rc5.json": {
+      "targets": 3,
+      "edits": 24,
+      "anchorBytes": 17409,
+      "replacementBytes": 34126,
+      "netAddedBytes": 16745
+    },
+    "v023-alpha3.json": {
+      "targets": 3,
+      "edits": 29,
+      "anchorBytes": 9100,
+      "replacementBytes": 25874,
+      "netAddedBytes": 16802
+    },
+    "tauri.json": {
+      "targets": 2,
+      "edits": 12,
+      "anchorBytes": 716,
+      "replacementBytes": 17064,
+      "netAddedBytes": 16374
+    }
+  }
+}

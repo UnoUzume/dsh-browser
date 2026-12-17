@@ -3,11 +3,16 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { dirname } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { DEFAULT_SETTINGS, SettingsStore, resolveSettings } from '../lib/browser-electron/settings-store.js'
+import { HistoryStore } from '../lib/host/history-store.js'
+import { DEFAULT_SETTINGS, SettingsStore, resolveSettings } from '../lib/host/settings-store.js'
 import { ElectronBrowserProvider } from '../lib/browser-electron/provider.js'
+import { executionAuthorityForSettings } from '../lib/compat/execution-authority.js'
 
 /** A unique settings file per test. */
 function settingsFile() {
@@ -33,10 +38,8 @@ async function waitFor(fn, ms = 3000) {
   }
 }
 
-/** Host stub answering the probes a navigation makes (stamp + url/title). */
+/** Host stub answering the document acknowledgement and URL/title probes. */
 function makeHost() {
-  // The document stamp must change per navigation, exactly like a real load,
-  // and the URL must reflect the address actually navigated to.
   let loads = 0
   let current = 'about:blank'
   return {
@@ -44,10 +47,12 @@ function makeHost() {
       return {
         id: 'view1',
         async sendCommand(method, params) {
-          if (method === 'Page.navigate') { loads += 1; current = params.url; return {} }
+          if (method === 'Page.navigate') { loads += 1; current = params.url; return { frameId: 'main', loaderId: String(loads) } }
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', loaderId: String(loads), url: current } } }
+          if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 }
           if (method === 'Runtime.evaluate') {
             const expr = params.expression ?? ''
-            if (expr.includes('timeOrigin')) return { result: { value: `${loads}|complete` } }
+            if (expr === 'document.readyState' || expr.includes('DOMContentLoaded')) return { result: { value: 'complete' } }
             if (expr.includes('document.title')) return { result: { value: `${current}\u0000Example` } }
             return { result: { value: { ok: true } } }
           }
@@ -62,11 +67,20 @@ function makeHost() {
 test('a missing file resolves to the documented defaults', () => {
   const store = new SettingsStore(settingsFile())
   assert.deepEqual(store.get(), DEFAULT_SETTINGS)
+  assert.equal(store.get().browser.channel, 'sidebar', 'native windows require an explicit external browser choice')
   assert.equal(store.get().history.enabled, true, 'history records by default')
   assert.equal(store.get().ui.autoExpandOnce, true, 'auto-expand is once-per-task by default')
   assert.equal(store.get().ui.closeWithSession, false, 'closing the interface is not the default end of a session')
   assert.equal(store.get().ui.quiet, false, 'quiet mode is opt-in: the default shares the window with the human')
   assert.equal(store.get().bridge.autoInstall, false, 'bridge maintenance is explicit by default')
+})
+
+test('persistent audit is opt-in and malformed sections cannot enable it', () => {
+  assert.equal(resolveSettings({}).audit.persist, false)
+  assert.equal(resolveSettings({ audit: { persist: true } }).audit.persist, true)
+  assert.equal(resolveSettings({ audit: false }).audit.persist, false)
+  assert.equal(resolveSettings({ audit: { persist: 'true' } }).audit.persist, false)
+  assert.equal(resolveSettings({ audit: { persist: true, maxEntries: 25, maxAgeDays: 7 } }).audit.maxEntries, 25)
 })
 
 test('bridge automatic-install compatibility defaults remain off', () => {
@@ -115,6 +129,36 @@ test('update merges, persists, and reads back', () => {
   assert.equal(onDisk.history.enabled, false)
 })
 
+
+
+test('independent processes serialize read-merge-write settings updates', async () => {
+  const file = settingsFile()
+  const moduleUrl = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '../lib/host/settings-store.js')).href
+  const child = `
+    import { SettingsStore } from ${JSON.stringify(moduleUrl)}
+    const [file, worker] = process.argv.slice(1)
+    new SettingsStore(file).update(worker === '0'
+      ? { history: { enabled: false } }
+      : worker === '1'
+        ? { ui: { autoExpandOnce: false } }
+        : worker === '2'
+          ? { cookies: { persist: false } }
+          : { vision: { strategy: 'nonVisual' } })
+  `
+  await Promise.all(Array.from({ length: 4 }, (_, worker) => new Promise((resolve, reject) => {
+    const spawned = spawn(process.execPath, ['--input-type=module', '-e', child, file, String(worker)], { stdio: ['ignore', 'ignore', 'pipe'] })
+    let stderr = ''
+    spawned.stderr.on('data', chunk => { stderr += chunk })
+    spawned.on('error', reject)
+    spawned.on('close', code => code === 0 ? resolve() : reject(new Error(stderr)))
+  })))
+  const merged = new SettingsStore(file).get()
+  assert.equal(merged.history.enabled, false)
+  assert.equal(merged.ui.autoExpandOnce, false)
+  assert.equal(merged.cookies.persist, false)
+  assert.equal(merged.vision.strategy, 'nonVisual')
+})
+
 test('a malformed file refuses the capability gates instead of failing or defaulting', () => {
   // The behaviour changed on purpose. A file that exists and cannot be parsed used to resolve to
   // DEFAULT_SETTINGS, which meant a torn write (a TerminateProcess during the save) or one stray
@@ -143,8 +187,8 @@ test('the provider honours a settings switch flipped at runtime', async () => {
   let settings = { ...DEFAULT_SETTINGS, history: { ...DEFAULT_SETTINGS.history, enabled: true } }
   const history = join(mkdtempSync(join(tmpdir(), 'dsh-settings-hist-')), 'history.jsonl')
   const p = new ElectronBrowserProvider(makeHost(), {
-    history: { file: history },
-    settings: () => settings,
+    visitedHistory: new HistoryStore(history),
+    execution: executionAuthorityForSettings(() => settings),
   })
   const sid = await p.open()
 
@@ -172,4 +216,37 @@ test('a settings file written with a UTF-8 BOM is still honoured', () => {
   assert.equal(settings.ui.autoExpandOnce, false, 'so did the switches')
   assert.equal(settings.ui.virtualCursor, false)
   assert.equal(settings.history.enabled, DEFAULT_SETTINGS.history.enabled, 'unspecified fields keep defaults')
+})
+
+
+test('settings writes carry a schema envelope while legacy unversioned documents still read', () => {
+  const file = settingsFile()
+  const store = new SettingsStore(file)
+  store.update({ ui: { quiet: true } })
+  const written = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(written.schema, 'dsh.browser.settings/v1')
+  assert.equal(written.ui.quiet, true)
+
+  writeFileSync(file, JSON.stringify({ ui: { quiet: false }, credentials: { allowRead: true } }))
+  const legacy = new SettingsStore(file).get()
+  assert.equal(legacy.ui.quiet, false)
+  assert.equal(legacy.credentials.allowRead, true)
+})
+
+test('an unknown future settings schema fails closed instead of being reinterpreted', () => {
+  const file = settingsFile()
+  writeFileSync(file, JSON.stringify({ schema: 'dsh.browser.settings/v99', credentials: { allowRead: true }, actions: { allowExecute: true } }))
+  const settings = new SettingsStore(file).get()
+  assert.equal(settings.credentials.allowRead, false)
+  assert.equal(settings.actions.allowExecute, false)
+  assert.equal(settings.actions.allowDownload, false)
+})
+
+
+test('an unsupported settings schema is never overwritten by a later settings edit', () => {
+  const file = settingsFile()
+  const original = JSON.stringify({ schema: 'dsh.browser.settings/v99', customFutureSection: { keep: true }, credentials: { allowRead: true } }, null, 2) + '\n'
+  writeFileSync(file, original)
+  assert.throws(() => new SettingsStore(file).update({ ui: { quiet: true } }), /schema is not supported|settings could not be saved/)
+  assert.equal(readFileSync(file, 'utf8'), original)
 })

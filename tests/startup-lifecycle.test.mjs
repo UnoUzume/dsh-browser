@@ -11,14 +11,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-const source = () => readFileSync(new URL('../src/browser-electron/system-browser.ts', import.meta.url), 'utf8')
+const source = () => ['system-browser-detection.ts','system-browser-lifecycle.ts','system-browser.ts'].map(name => readFileSync(new URL(`../src/browser-electron/${name}`, import.meta.url), 'utf8')).join('\n')
 
 /** The body of one method, so an assertion cannot be satisfied by a neighbouring one. */
 function body(name) {
   const text = source()
   // Three forms appear in this class: `private async x(`, `private x(`, and a bare `x(` for the
   // public members (`dispose`).
-  const candidates = [`private async ${name}(`, `private ${name}(`, `\n  ${name}(`]
+  const candidates = [`private async ${name}(`, `private ${name}(`, `protected async ${name}(`, `protected ${name}(`, `\n  ${name}(`]
   const start = candidates.map(candidate => text.indexOf(candidate)).find(found => found !== -1)
   assert.notEqual(start, undefined, `${name} exists`)
   // Braces are balanced in this file, so the first column-2 close is the end of the member.
@@ -57,52 +57,30 @@ test('a hand-off reads as "the browser is already there", not as a failure', () 
   const branch = text.slice(exitedAt, text.indexOf('if (stopped === ', exitedAt + 10))
   // Exit code 0 is the hand-off signature: the request went to the instance holding the profile.
   // That instance is the browser this host wanted, so the right answer is to connect to it.
-  assert.match(branch, /if \(clean\) \{[\s\S]{0,200}adoptRunningBrowser/, 'a clean exit retries adoption')
+  assert.match(text, /child\.exitCode !== null && child\.exitCode !== 0/, 'a clean launcher exit leaves endpoint discovery running')
   // The non-zero case still has to reach the user: a crash or a missing library is not a hand-off.
-  assert.match(branch, /clean\s*\n?\s*\?/, 'and the message still distinguishes the two')
+  assert.match(branch, /hand the request anywhere/, 'a failed launch is not described as a hand-off')
 })
 
-test('blank pages are collapsed, with discovery enabled first', () => {
-  const normalize = body('normalizeBlankPages')
+test('startup discovers targets without closing surplus pages', () => {
+  const normalize = body('start')
   // Without discovery the browser may omit pages that existed before this client connected —
   // which is exactly the page that needs closing. Skipping it is how the first attempt failed
   // silently.
   const discoverAt = normalize.indexOf('Target.setDiscoverTargets')
-  const getAt = normalize.indexOf('Target.getTargets')
   assert.notEqual(discoverAt, -1, 'discovery is turned on')
-  assert.notEqual(getAt, -1, 'and the targets are listed')
-  assert.ok(discoverAt < getAt, 'discovery comes first')
 
-  // One blank is KEPT — buildSession adopts it. Closing all of them would put the plugin back to
-  // creating a page while the browser's own page sits there unclaimed.
-  assert.match(normalize, /if \(!kept\) \{ kept = true; continue \}/, 'exactly one blank is kept')
+  // Pre-existing blanks are left alone rather than reused or closed: even a blank-looking tab may
+  // be a popup or document the user expects to keep.
+  assert.doesNotMatch(source(), /normalizeBlankPages|blanksNormalized/)
   // And a page the plugin is already driving is never closed, however blank it looks.
-  assert.match(normalize, /claimed\.has\(targetId\)/, 'claimed targets are skipped')
+  assert.doesNotMatch(normalize, /Target.closeTarget/)
 })
 
-test('a view adopts a blank page instead of discarding the one the browser opened', () => {
+test('a view always receives a fresh target instead of a pre-existing page', () => {
   const build = body('buildSession')
-  assert.match(build, /await this\.adoptBlankTarget\(client\)/, 'adoption is attempted')
-  assert.match(build, /adopted \?\? await this\.createTarget\(client\)/, 'and creation is the fallback')
-
-  const adopt = body('adoptBlankTarget')
-  // Two views sharing one page would be worse than an extra tab, so an already-claimed target is
-  // not eligible.
-  assert.match(adopt, /claimed\.has\(entry\.targetId\)/, 'a claimed page is never handed to a second view')
-  assert.match(adopt, /isBlankUrl\(entry\.url\)/, 'and only blanks are considered')
-})
-
-test('only real blanks are eligible for closing', () => {
-  const text = source()
-  const at = text.indexOf('function isBlankUrl(')
-  assert.notEqual(at, -1, 'the predicate exists')
-  const fn = text.slice(at, text.indexOf('\n}\n', at))
-  // Narrow on purpose: the caller CLOSES what this returns, so a loose test ("no path",
-  // "starts with chrome://") would eventually match a page the user is reading.
-  assert.match(fn, /url === 'about:blank'/, 'about:blank qualifies')
-  assert.match(fn, /chrome:\/\/newtab/, "Chrome's new-tab page qualifies")
-  assert.doesNotMatch(fn, /startsWith\('chrome:\/\/'\)\)/, 'but not every chrome:// page')
-  assert.doesNotMatch(fn, /url === ''|url\.length === 0/, 'and not an empty string')
+  assert.match(build, /await this\.createTarget\(client, viewId\)/, 'creation records the owning view')
+  assert.doesNotMatch(build, /adopt|ContentTarget|prepared/, 'no pre-existing page is implicit automation context')
 })
 
 test('teardown asks the browser to close before killing it', () => {

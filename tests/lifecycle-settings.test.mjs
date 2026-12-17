@@ -9,8 +9,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { DEFAULT_SETTINGS } from '../lib/browser-electron/settings-store.js'
+import { DEFAULT_SETTINGS } from '../lib/host/settings-store.js'
 import { ElectronBrowserProvider } from '../lib/browser-electron/provider.js'
+import { executionAuthorityForSettings } from '../lib/compat/execution-authority.js'
 
 /** Host stub that records the lifecycle hooks it is asked for. */
 function makeHost() {
@@ -18,12 +19,16 @@ function makeHost() {
   return {
     calls,
     createView() {
+      let loader = 0
       return {
         id: 'view1',
         async sendCommand(method, params) {
+          if (method === 'Page.navigate') return { frameId: 'main', loaderId: String(++loader) }
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', loaderId: String(loader), url: 'https://example.com/' } } }
+          if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 }
           if (method === 'Runtime.evaluate') {
             const expression = params.expression ?? ''
-            if (expression.includes('timeOrigin')) return { result: { value: '1|complete' } }
+            if (expression === 'document.readyState' || expression.includes('DOMContentLoaded')) return { result: { value: 'complete' } }
             if (expression.includes('document.title')) return { result: { value: 'https://example.com/\u0000Example' } }
             return { result: { value: { ok: true } } }
           }
@@ -41,7 +46,7 @@ function makeHost() {
 }
 
 const withUi = (ui, host = makeHost()) => ({
-  p: new ElectronBrowserProvider(host, { settings: () => ({ ...DEFAULT_SETTINGS, ui: { ...DEFAULT_SETTINGS.ui, ...ui } }) }),
+  p: new ElectronBrowserProvider(host, { execution: executionAuthorityForSettings(() => ({ ...DEFAULT_SETTINGS, ui: { ...DEFAULT_SETTINGS.ui, ...ui } })) }),
   host,
 })
 
@@ -70,7 +75,7 @@ test('a carrier without the hook is unaffected', async () => {
   delete host.releasePage
   delete host.collapse
   const p = new ElectronBrowserProvider(host, {
-    settings: () => ({ ...DEFAULT_SETTINGS, ui: { ...DEFAULT_SETTINGS.ui, closeWithSession: true, autoExpandOnce: false } }),
+    execution: executionAuthorityForSettings(() => ({ ...DEFAULT_SETTINGS, ui: { ...DEFAULT_SETTINGS.ui, closeWithSession: true, autoExpandOnce: false } })),
   })
   const sid = await p.open()
   await p.close(sid)

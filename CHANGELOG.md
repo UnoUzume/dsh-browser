@@ -2,87 +2,541 @@
 
 本文件记录各轮功能开发与问题修复(由仓库外独立文档迁移,随仓库管理)。
 
-## 未发布
+## 1.3.0 (2026-12-16) — Windows/Web 验收回归修复与 Web 侧栏自动化
 
-### `list` 不再因为渲染器不肯执行脚本而整体失败
+### 主要变化
 
-真机实测（DSH NEXT 2.0.24-next，解包布局，bridge 协议 3）：对外壳窗口调用
-`executeJavaScript` 时，无论字符串多简单都返回 "Script failed to execute"，于是 `list`
-的两处渲染器询问（身份、面板根）把整个报告拖成错误——插件看到的是"空侧栏"。
+- **Web 侧栏自动化**：Web sidebar 现在是如实声明的自动化载体，可在沙箱代理页面内导航、观察、点击、输入、滚动、执行受限脚本和捕获引用；它不是 CDP，输入是 synthetic DOM input，截图、下载、cookie 导出、原生标签和 trusted input 仍不可用。
+- **Windows 自动填充与 Tauri 维护**：修复桌面桥接/webview 自动填充中继、导航期半安装状态和 Tauri 退出菜单维护超时。
+- **外部 Edge/Chrome 可见性**：`browser.channel=edge/chrome` 且 `browser.headless=windowed` 时不再被 quiet 硬编码停到离屏窗口。
+- **Web guest 兼容**：直接 `location.*` 导航回到代理，子资源瞬时网络错误有一次有界重试，微博媒体不再因 ORB/CORS/Referer 组合黑屏，容量较大的现代 JS bundle 可正确重写且重写耗时显著降低。
+- **性能**：静态重写资源保留同一 `storage-context`，避免核心 JS/CSS 被预加载一次、运行时再改写成第二次请求；真实 Weibo 侧栏复测重复对为 0。代理 HTML 首包仍存在约 4 秒级上游/代理延迟，作为已知限制继续跟踪。
+- **工具边界**：`dsh_browser_web_fetch` 的适用边界、Web 自动化限制和兼容性事实已明确，减少模型把 Web 侧栏误认为完整 CDP 载体的情况。
 
-- 身份询问与面板探测合并为**一次**脚本；页面答不上来时，`list` 退回以所有权账本为准：
-  本会话账本里的页面照常列出，未认领的页面照旧不归任何人，`frame` 退回 debugger 探测。
-- 关闭/驱动等需要证据的操作**不变**：账本之外仍要求渲染器证明。
+### 验证
 
-### 会话 ID 不再要求 `session-` 前缀，面板按外壳实际显示的 owner 认领
+- 未发布 tarball 已在真实 Windows Web/Desktop 验证；Web 侧栏用真实点击完成整局简单数独（58/58 步），微博 reload 后可见图片无 broken、视频无黑屏症状。
+- PR #511 CI 13/13 通过；本版本仍未声称解决 #148/#216 的长时间渲染进程内存问题，也未声称 Web 侧栏具备 CDP/trusted input。
 
-DSH 的会话 ID 在不同版本里分别是 `session-<uuid>`、`aa_<hash>_sess_<rand>` 和裸 uuid，
-而 bridge 与 client 把 `/^session-/` 当作"是不是合法会话 ID"的判据（bridge 6 处、client 3 处）。
-后果不是报错，而是**误判**：`dsh_browser_open` 回"this host supplied no conversation id"，
-插件据此认为侧栏不可驱动，改开一个用户看不见的独立窗口。
+## 1.2.2 (2026-12-04) — Browser-owned batching, carrier architecture closeout, and release blockers
 
-- 新增 `namesConversation()`：只判断"是不是一个能命名会话的非空字符串"，形状由外壳的
-  `data-sidebar-right-session` 决定。`ensureSidebar` 仍要求请求本身带上会话 ID（不拿共享键
-  去替某个会话开标签）。
-- bridge 的冷路径所有权证明：先按调用方给的名字问渲染器，问不到时**再问外壳当前显示的唯一面板**
-  ——这正是 `dsh_browser_*` 不带 agent 上下文时的情形；此前 bridge 刚放好的页面，下一次调用
-  就报 "guest N is not held by this conversation"。两个面板同时显示时不猜（宁可不给证据）。
-  `list` 的"旧版 client 没有身份 API"不再变成异常，但"有 API 却答不上来"仍是异常。
-- client 侧读操作（`panelGuest`）在调用方名字没有自己的面板、而外壳恰好只显示一个面板时，
-  改用那个面板；`openPanel` **保持严格**（不替调用方去操作人家的屏幕），`panelGuests` 作为
-  所有权证据**保持精确**，`closePanelGuest` 先由 guest 定位真正的持有者再按该持有者关闭。
+### Release-blocking fixes
 
-### 侧栏同页端到端实测通过（DSH NEXT 2.0.22-next）
+- **The standalone Electron runtime no longer hard-requires npm** ([#309](https://github.com/wqty123/dsh-browser/issues/309), [#358](https://github.com/wqty123/dsh-browser/issues/358)): provisioning is owned by one shared bootstrap. It still uses npm when present, but can also use the pnpm bundled with DSH (or a system pnpm) to create the same `node_modules/electron` layout, and its dependency-closure check understands pnpm symlink/virtual-store layouts. Recovery text no longer treats missing `npx` as the only path.
+- **The compatibility report can prove Electron automation**: a bounded spawn probe can move Electron-backed `browser.*` capabilities out of permanent unknown; failed probes remain honestly unknown. Unknown `panel.*` states also no longer use the terminal `panel-unavailable` reason code.
+- **Published peer ranges use the real package version lines** ([#327](https://github.com/wqty123/dsh-browser/issues/327)): `@deepseek-ai/cordis` is published as `>=4.1.0 <5.0.0` and `@deepseek-ai/schemastery` as `>=3.19.0 <4.0.0`. Only peers that actually follow the DSH version line keep the `engines.dsh` range, removing the permanent “above the explicit upper bound” health warning on rc.5.
 
-见 `docs/measurements/2026-11-20-sidebar-e2e.md`：`open → snapshot → execute → click → wait → content`
-六步全部落在右侧栏的同一个 `webview` 上，全程没有独立窗口，`bridge list` 始终报 `frame:"webview"`。
-安装侧用到本次新增的三段 macOS 适配（进程检查、unpacked 容差、`open -a` 启动）。
+### Major changes since 1.2.1
 
-### 新增只读诊断操作 `diagnose`
+- **Security and credential boundaries:** page-script execution is off by default and explicitly opt-in; credential vault writes are serialized across processes; fill validation, origin matching, OS keychain evidence, and local route boundaries were hardened; tool registration refreshes when settings change.
+- **Evidence-bearing tools:** compact snapshot diffs, audit receipts, structured scrape validation, network waterfall/timing, download byte/hash evidence, trusted input generations, permission presets, download type policy, keyboard accessibility, and password CSV import are now part of the tool surface.
+- **Carrier architecture closeout:** scraping, content projection, forms, input, traversal, credentials, history, document epochs, challenges, and readiness now sit behind fixed page operations / projections / the session journal instead of each carrier owning its own copy of the facts.
+- **Real interaction and lifecycle reliability:** ambiguous semantic targets are refused rather than guessed; clicks wait for scrolling to settle; system-browser downloads, current PerimeterX challenge copy, unattended-vs-interactive presentation, and bounded managed-browser teardown were fixed.
+- **Background tasks and batching:** the browser task worker supports incremental progress, revision-aware waiting, stop/steer, durable journals, and output evidence. `dsh_browser_code` is browser-owned in both standard and PTC modes; under PTC, host `run_code` is only transport. Cross-navigation scripts now fail with an explicit split-and-resume error.
+- **CI closeout:** static checks run once; the three-DSH compatibility matrix remains; full real-browser E2E runs only on rc.5 while rc.3/alpha.3 run boundary smoke tests, and pack is no longer repeated three times.
 
-给 bridge 加了一个只读 op：返回外壳渲染器里的面板容器、`<webview>` 数量、`dshDesktop.browser`
-暴露的方法，以及插件 client 半是否存在。它不放置、不聚焦、不驱动任何页面，用于把“面板为什么
-看不见”从猜测变成观测——这次就是靠它把 `data-sidebar-*` 标记缺失与原生视图通道区分开的。
+### Still not claimed as fixed
 
-### 真机 A/B：`list` 从整体失败到可用
+- The long-running renderer memory / VM-region growth in [#148](https://github.com/wqty123/dsh-browser/issues/148) and [#216](https://github.com/wqty123/dsh-browser/issues/216) still lacks a confirmed reproduction. This release contains related lifecycle mitigations, but does not claim those issues are closed.
 
-同一台机器、同一个 DSH NEXT 2.0.24-next 外壳（见 `docs/measurements/2026-11-20-sidebar-list.md`）：
+## 1.2.1（2026-12-01）— 修复 npm 1.2.0 的宿主补丁规格 0 字节
 
-| 组 | `version` | `list`（空 / `session-` / `aa_…_sess_…` 三种 owner） |
-|---|---|---|
-| 上游 0.5.8 bridge | ok | **全部 `ok:false / Script failed to execute`** |
-| 本 fork 的 bridge | ok | 全部 `ok:true`，`sidebar` 为空只因为宿主工具层未挂载、无会话认领页面 |
+- **1.2.0 的发布包里 5 个 alpha3 宿主补丁规格是 0 字节**（`v023-alpha3-revision1/2/3/4/6.json.gz`）。`apply.mjs` 在模块加载期 `gunzipSync` 它们，抛 `Z_BUF_ERROR`，`browser-electron` 的 fiber 因此从未激活，载体整体失效，任何浏览器工具都报 `no browser provider is registered`（issue #188）。
+- **规格加载改为容错**：新增 `dsh-host-patch/spec-load.mjs`，逐个读取规格；缺失、空文件、损坏的 gzip 都被跳过，只丢那一条修订，载体照常启动。
+- **出包前拒绝空文件**：`scripts/pack.mjs` 现在会扫描暂存树，任何 0 字节文件都会让打包失败并列出路径——同类的截断不会再进到 npm。
+- **`.gitattributes` 给 `*.gz` 标注 `binary`**，避免文本归一化把二进制规格当成文本处理。
+- 回归测试：`tests/host-patch-spec-load.test.mjs`（含"某个修订 0 字节时 `apply.mjs` 仍能 import"）、`tests/pack-consumer-paths.test.mjs`（空文件被报出）。
+## 1.2.0（2026-11-30）— DSH 0.2.3-alpha.3 适配与修复批次
 
-### macOS / NEXT 桌面端被认出来
+合入 alpha3 适配与修复批次（PR #149–#184）：
 
-- `desktop-bridge/desktop-identity.json` 与 `FALLBACK_RULE` 增加 `dsh-desktop-next`：NEXT
-  构建下设置面板此前显示"本机没有桌面端"，而 bridge 正在那个安装里运行。
-- 安装器的默认探测补上"DSH NEXT.app"这一实际安装名，并接受直接传 `.app` 包（自动解析到
-  其 `Contents`）；测试边界仍在解析**之后**校验，解析不会成为越出测试目录的通道。
-- 多份安装时的取舍（真机 `/Applications` 同时有 `DeepSeek Harness.app` 与 `DSH NEXT.app`）：
-  只有一份就直接用；多份时**只有正在运行的那份**算答案——都不在跑就报"没找到"，而不是随手
-  挑一个（挑错等于往另一个应用里装 bridge）。实测：NEXT 在跑时解析到 NEXT，`DeepSeek Harness.app`
-  被正确跳过。
+- **适配 DSH 0.2.3-alpha.3**（#158、#161、#165、#166）：工具运行时与客户端构建适配 alpha3；宿主补丁按 spec 标记 alpha3 修订版本（r4）、绑定 dockkit 客户端入口的 `openReservedTab`、补齐 alpha3 主扩展依赖与渲染持有修正；alpha3 缺少 disabled 标签令牌与稀疏工具栏状态时回退。
+- **Web guest 隔离与凭据轮换**（#153、#159）：guest 能力按 peer 生命周期约束并可轮换，过期撤销留墓碑、续期撤销竞态关闭；凭据 guest CORS 中和，恢复 opaque 隔离语义，保留下载语义。
+- **凭据保管库 MVP**（#168）：加密凭据库、原生侧栏自动填充、桌面 Chrome 填充验证，写入支持回滚、填充防页面/导航滥用。
+- **扩展 MV3 保活与管道超时**（#182、#184）：native host 周期 ping 保持扩展 worker，断开后短退避重连；relay 管道连接有独立的 1500ms 截止，不再与认证超时共用导致秒级卡顿。
+- **会话释放清理**（#177–#181）：`releaseSession` 关闭会话的 panel guest，失败的 `ensureSidebar` 回收 guest；显式 release 才关闭页面；alpha3 rev7 原生槽位释放立即撤销；桥接恢复后清除中断的维护提示。
+- **维护与重试**（#169、#172、#173）：卡死的 Desktop 超过优雅退出期限后强制终止；杀进度窗口前验证 pid 归属；中断的桥接任务显示为可重试而非静默；卡住的载体尝试不再阻塞后续重试。
+- **其它修复**（#149–#152、#154–#157、#160、#163、#164、#167、#170、#183）：不可用 panel 诚实失败且不回退载体、重定向后允许原生接管；#132 重复注册根治；真实 CDP 视口几何与浏览器缩放截图修正；恢复独立 Electron 供应与不完整运行时拒绝；guest 代理 undici 内联进包；签名未打包 native 的安装器校验；rc.5 样式表自注入回退；panel 服务注册表与最长寿命服务保持控制权；模态/菜单覆盖时隐藏侧栏 guest；就绪读取不再随载体刷新持有；清单未声明的链接依赖按残留处理。
+- **已知限制**：rc.3 恢复的侧栏标签页重启后不自动恢复；Web 模式下 guest 页面可通过 `location.href` 读到代理 URL；#148 的内存泄漏未复现（已含缓解）；完整真机 Desktop/Web 验收尚未全部完成。
 
-### 测试
+## 1.1.0（2026-11-28）— 桌面端识别与退出修复合并发布
 
-新增回归：四种会话 ID 形状在 bridge 与 client 上都能用；空白 ID 仍拒绝；单面板兜底生效、
-两面板时不猜；NEXT 包名被识别；安装器探测包含 `DSH NEXT.app` 并接受 bundle 参数。
-三个安装器隔离测试在本机 macOS 上连**未修改的基线**也失败（`/tmp` 与 `/private/tmp`
-真实路径不一致，测试内的边界校验先于其自身路径归一化），与本次改动无关。
+包含 1.0.4 的全部内容，并合入原先拆分的桌面端修复（PR #144）：
+
+- **官方 Desktop 0.14.0 被正确识别**（#112）：`out/main/index.js` 入口 + `@deepseek-ai/dsh` 依赖作为候选入口，识别后按可打补丁状态给出说明，而不是当作"未检测到桌面端"。
+- **退出不再被永久取消**（#137、#125）：`will-quit` 里 `preventDefault()` 之后的重入有截止时间，单实例锁随之释放。
+- **native host 以 node 方式运行**（#129）：启动器带上 `ELECTRON_RUN_AS_NODE=1`，扩展连接不再拉起 GUI 实例抢焦点。
+- **第三方壳被识别并说明**（#62）：共享包名但入口不同的 electron-vite 外壳，状态检查与安装器点名拒绝并说明原因，不改动任何文件。
+- **宿主补丁 revision 9 快照**与标记随注入体移动。
+- 1.0.4 的全部修复：出包完整性校验（`browser-extension/` 缺失即拒绝）、peer 范围改写、#140 截图几何、#127 dock 会话切换、#132 幂等注册、#142 终态失败失效、#126 仅移除桥接。
+## 1.0.4（2026-11-28）— 打包形态修复与设置页收敛
+
+- **修复 1.0.3 的打包缺陷（本次发布的主因）。** 1.0.3 的 tarball 缺 `browser-extension/`，导致 `native-host/install.mjs` 在真实桌面上报 `ERR_MODULE_NOT_FOUND: browser-extension/constants.mjs`，本机消息宿主注册全线失败，设置页显示 `DESKTOP_MAIN_EXTENSION_UNSUPPORTED`。现在 `scripts/pack.mjs` 整包复制、按 `files` 打包，并在出包前校验 10 个运行时关键路径（含 `browser-extension/constants.mjs`、`native-host/install.mjs`），缺一即拒绝出包；`npm run` 的发布清单不再删除 `files`。1.0.3 已标记废弃并指向 1.0.1。
+- **发布链路的 peer 修复。** `scripts/publish-manifest.mjs` 把 `workspace:^` 改写成真实范围（`>=0.2.2-rc.3 <0.3.0`），避免 tarball 安装拿到无法解析的 peer。
+- 其余内容同下方「设置页按载体收敛」一节（截图几何、dock 会话切换、幂等注册、补丁区显隐等）。
+### 设置页按载体收敛与两个用户可见修复（1.0.4 内容明细）
+
+- **#131 增加"替换已有安装"的备份路径。** `node tools/deploy-local.mjs --replace` 先把旧安装目录改名为 `<target>.backup-<时间戳>` 再装新版本，避免覆盖后新旧文件混杂；目录链接（Junction）安装会被拒绝并提示先移除链接。npm 安装仍走 DSH 的"先移除再安装"。
+- **#140 截图按页面视口截。** 本机复现：页面 `viewport 1254×707`，截图却是 `231×960`（同一文档，洋红背景可见），说明原生 capture 描述的是"视图"而非页面布局面。现在原生截图的长宽比与 `Page.getLayoutMetrics` 的视口不符时，改用 CDP 视口 clip 重截；形状相符（含 DPR 2）不重截。`tests/screenshot-geometry.test.mjs` 守住这三条。
+- **桥接重装不再卡在交互提示。** 用户机器的重装日志里 pnpm 打出一行 `?`（供应链接策略确认）后非零退出，事务回滚，桥接永远修不好。reconcile 现在以 `CI=true`、`--reporter=append-only` 运行，无人值守命令只产出日志、不提问。
+- **#127 发布去重。** 标签页每次 tick 都会重建快照并写 store，store 每次 `set` 都通知订阅者，dock 于是重渲染再发布——这是 React #185 的典型燃料。现在快照未变化时不写 store（`sameFrameState`），新 `tests/frame-state.test.mjs` 守住"同值不发布、任一字段变化仍发布"。
+- **#132 重复注册防护。** 同一上下文第二次 `apply()` 直接跳过并打 warn（`apply-guard`），版本自更新产生的新 bundle 仍是新模块实例、照常注册；`watchClientVersion` 与 `applySettingsSection` 各自 try/catch，一个注册失败不再连坐整批。
+- **#59 诊断。** runtime status 逐条解析 6 个 host peer，未解析的在诊断区列出（包名 + 解析器原文），这是"四入口不激活"最缺的一条证据。
+- **#106 诊断。** 每次载体采纳都记 reason（最近 8 条）并在诊断区列出，用于判断"选了 Chrome 却走侧栏"是检测失败还是被侧栏覆盖。
+- **#140 的读数进 `dsh_browser_state`。** 状态行现在带 `viewport 1029×768 @2 (window 1050×1784)`：截图尺寸与页面自报几何不一致时，这一行就能证明"截到的是另一个 surface"。探测版本升到 10，已加载的页面会自动重装探测。
+- **#142 桥接恢复后不再常驻「桥接维护失败」。** 上一次维护的终态 `failed` 记录只会在下一次维护开始时被覆盖，桥接明明已经 `installed` 且 `running`，设置页还是常驻红字。现在桥接健康时这条终态失败不再渲染（诊断折叠里仍保留原始记录），只有桥接仍不健康时才提示。
+- **#126 新增「仅移除桥接」出口。** 宿主维护任务接受 `uninstall` 动作：还原宿主补丁与拆包布局后即停止，不再顺手重装；设置页在桥接行里给出「仅移除桥接」按钮，作为桌面集成本身出问题时的退路。
+- **宿主补丁区按「这一版还需要吗」显隐。** 补丁规格里带上 `native` 标记（0.2.3 线已原生支持），宿主回报 `needed`；面板只在 `needed === false` 时整块隐藏，老版本（rc.3 / rc.5 / Tauri）仍显示。补丁操作收敛成**一个按钮、与标题同一行**：未打=安装、已打=卸载、出问题=重装。
+- **可用状态统一绿色。** CDP 就绪、已找到但尚未启动的浏览器、Web 侧栏都算「可用」，统一绿色徽标；琥珀色只留给真正不可用。
+- **浏览器扩展与「仅用 CDP 驱动」收进高级设置。** 主面板只保留「默认浏览器 + 环境检查（CDP）」；扩展状态、一键安装、「用我自己的浏览器」的选择在展开高级设置后才出现，不展开不渲染。
+- **Web 表面不再报告 Desktop 专属状态。** 桥接、宿主补丁、扩展注册三类诊断都要求 `window.dshDesktop` 存在；Web 端侧栏状态改为「Web 侧栏可用」，不再借用桥接措辞。
+
+## 1.0.3（2026-11-27）— 载体预算收口与文案去混排
+
+- **载体与维护的时间预算收进 `assets/browser-policy.mjs`。** 同一个 30 秒原先在四个模块各写一遍（桌面桥调用、CDP 命令、桥接安装、profile 命令），改一处会漏三处；现在分别由 `CARRIER_CALL_TIMEOUT_MS` / `CARRIER_DOWNLOAD_TIMEOUT_MS` / `CARRIER_PROBE_TIMEOUT_MS` / `MAINTENANCE_PROCESS_TIMEOUT_MS` / `MAINTENANCE_QUIT_WAIT_MS` / `PROFILE_COMMAND_TIMEOUT_MS` 表达，并新增 `tests/carrier-budgets.test.mjs` 守住“探针 < 调用 ≤ 下载”的语义顺序。
+- **缺浏览器提示不再中英混排。** `missing-system-browser.ts` 里 `'本机 Chrome / installed Chrome'` 这类同一字符串塞两种语言的写法改为单一英文标签（该提示正文本就是英文）；中文用户的入口是设置页的载体名，仍由面板文案负责。
+
+## 1.0.2（2026-11-27）— 适配 DSH 0.2.3-alpha.2
+
+- **`engines.dsh` 回到已验收的下限 `>=0.2.2-rc.3 <0.3.0`，CI 增加 0.2.2-rc.5 一条腿。** 之前的下限一度被抬到 `0.2.3-alpha.2`，官方桌面（内置 `0.2.2-rc.5`）因此装不上；而 0.2.3 的鉴权修复在运行中的 0.2.3-alpha.2 宿主上实测已经生效（插件路由返回 401 而不是 503），不需要靠抬下限来“声明支持”。现在三行都进 CI：rc.3、rc.5、0.2.3-alpha.2，`0.2.2-rc.1` 及更早仍被拒绝。
+- **Web 侧栏的引用通道恢复。** 客户端只接受隔离来源（`null`）的消息，而授予了同源存储的载体会从本应用来源发消息，于是引用确认、子标签请求全部被丢弃。现在两种来源都接受，仍以 `event.source` 证明是同一个帧。
+- **文档不再对已加载的页面报“加载失败”。** 等不到文档身份回执时不再触发 `guestFailed`（那会把整个载体标记为不可用），而是按已加载处理，引用通道保持不可用状态。
+- **路由常量收敛到 `assets/browser-policy.mjs` 一处。** 打开请求、表面声明、桥接动作、宿主补丁维护、自动维护、接管、Web 来源这 7 条路由原先在模块里各自声明，客户端设置面板另有 7 处字面量；现在宿主与客户端都从同一份协议常量导入。
+- **`dsh_browser_do` 的 tap 不再把按钮自己的子元素当成遮挡。** 可达性检查只比较 `elementFromPoint` 命中的元素描述，Heroku 登录按钮 `<button><i> Login</i></button>` 命中的是 `<i>`，于是报“被遮挡”。现在命中目标本身或其后代（含 open shadow root 内）都算落在目标上；目标内部的浮层（模态框）与真正的遮挡照旧按遮挡处理。
+- **`dsh_browser_do` 不再把 `{"type": "field", …}` 当成输入步骤。** 之前只数步骤里属于步骤种类的键，模型写的 `{"type":"field","selector":"#username","text":"tomsmith"}` 被当成 `type` 步骤，在没有焦点的页面上输入字面量 `field`；`{"type":"tap",…}` 同理。现在参数 schema 的每个步骤是只含一个种类键的 `oneOf`，描述里给出 field 与 tap 示例，含其它键的步骤在任何动作执行前就被拒绝。
+- **没有可编辑元素获得焦点时，输入直接报错而不再让页面崩溃。** Electron 访客页（DSH Desktop 与 DSH Tauri 侧栏）在无焦点时收到 `insertText`（原生或 CDP `Input.insertText`）会让渲染进程崩溃，DSH Tauri 随即关闭该页，页面显示「could not load」，标签页和浏览器句柄全部失效。现在 `type` 先确认焦点在文本框、文本域、可编辑元素或 `designMode` 文档上，否则返回 `BROWSER_TYPE_NO_FOCUS`，不发送任何输入。
+- **Web 代理与引用取图不再受 DNS 重绑定影响。** 之前先解析一次目标做本机/内网/DSH 主机检查，连接时 `fetch` 再自己解析一次，第二次的回答可以是回环或内网地址。现在 `handleGuest` 和 `fetchGuestResource` 每一跳都只连检查过的那个地址（undici `Agent` 的 `connect.lookup` 固定返回它，Host 与 SNI 不变）。
+- **Web 侧栏引用带图片不再失败。** 冻结快照只带图片 URL，服务端却用 CDP 浏览器会话下载/栅格化，而 iframe 侧栏没有会话，结果每次都是 422 `image-unavailable`。现在来自已登记 Web 来源的冻结快照，图片由服务端按 guest 代理同样的目标规则（禁本机/内网/DSH 主机，逐跳检查重定向）和 guest Cookie 取回，按 `source-image` 保存。
+- **带图片的网页引用不再在提交时断开。** 页面侧引用栏把整份冻结快照（图片内联）POST 到 `/dsh-builtin-browser/reference/capture`，快照本身允许到 `MAX_FROZEN_CAPTURE_CHARS`（400 万字符），但这条路由沿用了设置接口 64 KiB 的请求体上限，超出就销毁连接，浏览器只看到 `net::ERR_UNEXPECTED`（Tauri 实测 65,728 字节的标题+首段+信息框图片选择失败，纯文本成功）。capture 路由的上限现在由快照上限推出（每字符最多 3 字节 UTF-8，加 64 KiB 其余字段）；其它路由仍是 64 KiB。
+- **网页引用的内容真正送到模型。** 之前引用的正文、表格和图片只在 `browserReferenceSubmission` 提交缝里拼装，而 DSH 0.2.2-rc.5 与 0.2.3-alpha.2 的发送路径是 `[...附件, { type: 'text', text }]`，从不调用它，模型只收到一个 `<dsh-browser-reference …/>` 标记。现在提交缝已删除：引用确认时，正文与 Markdown 表格作为一段 `<dsh-browser-quote>…</dsh-browser-quote>` 引文连同来源标记插入输入框，随消息原样发送且只发送一次；图片经宿主自己的拖放路径（`conversation.createDrafts` + `inputActions.addAttachments`）放进输入框附件，引文中留有对应占位。已发送气泡仍只显示引用胶囊。卡片上的「引用评论」不再单独发送，补充说明直接写在输入框里。
+- **安静模式下 Installed Chrome / Edge 打开第一个页面不再抢焦点。** 浏览器以 `--no-startup-window` 启动，第一个页面会新建窗口；`Target.createTarget` 只带 `background: true` 时 Chromium 仍会激活这个新窗口并把它带到前台。安静模式现在同时传 `focus: false`，新窗口打开但不改变当前窗口焦点；已有窗口里的新标签页仍在后台打开。
+- **安静模式下 Installed Chrome / Edge 的第一个窗口不再盖住屏幕。** `focus: false` 只保住了键盘焦点，新窗口仍以正常状态出现在最前。最小化不可行：最小化窗口里的页面是 `hidden`，rAF 停止（Windows 实测 6 秒 0 帧），百度数独这类页面不渲染。现在第一个页面用 `Target.createTarget` 的 `newWindow` + `left`/`top` 直接建在屏幕之外、窗口状态保持正常（不支持该参数的旧 Chromium 退回不带它创建，随后用 `Browser.setWindowBounds` 移走）；建好后按页面自己的 `screen` 检查，仍与某个显示器重叠就继续往外移，直到不落在任何显示器上。启动参数加 `--disable-backgrounding-occluded-windows`（否则 Windows 遮挡检测会把屏外窗口当成隐藏）、`--disable-renderer-backgrounding`、`--disable-background-timer-throttling`。agent 的导航与切换标签从不移动这个窗口；用户在面板里选中标签、或请求人工接管时，把它移到主显示器并缩放到放得下，不激活窗口（选中的标签在后台时才 `Page.bringToFront`），在 Windows 上，窗口停在屏外期间有一个隐藏的 PowerShell 进程（Add-Type 只编译一次，每 500 ms 查前台窗口）在看前台窗口：用户从任务栏或 Alt-Tab 激活它（前台窗口属于我们的 Chrome 进程、且不在任何显示器上），同样移到主显示器；CDP 点击只让页面获得焦点、不会让窗口成为前台，所以 agent 操作不会触发。接管一个藏在别的标签后面的页面时，`Page.bringToFront` 会抢前台，因此等用户激活窗口后再发。监视进程在没有窗口停在屏外、浏览器重置或插件退出时停止，父进程消失时自行退出；PowerShell 不可用或崩溃时只记一次日志，退回面板与接管两条路。非 Windows 不启动监视，接管时隐藏页面立即 `bringToFront`。此后窗口归用户，插件不再移动。非安静模式不变。
+- **DSH Tauri 侧栏登录在重启后保留。** DSH Tauri 不运行 DeepSeek Harness Desktop 的 `lib/main.js`，主进程是 electron-rs，侧栏页面拿到的是内存分区 `electron-browser-<uuid>`，重启后 Cookie 和 localStorage 全部丢失；插件也因此报告「DSH Desktop not found」。现在插件按 `runtime/<平台>/electron-rs.json` 的 `dsh-tauri` 标识识别 DSH Tauri（优先识别承载当前进程的那一个），设置页显示「DSH Tauri 侧栏补丁」，一键把宿主补丁 `dsh-host-patch/tauri.json` 应用到 `runtime/browser.cjs`（按 v0.33.0 原文件的 sha256 匹配，可恢复）：侧栏改用按 DSH_HOME 区分的持久分区（与 rc.5 一致，多个窗口共用同一份登录），并把 Chromium 退出时丢弃的会话 Cookie 存档、在下次发放侧栏页面前恢复。重启 DSH Tauri 后生效。Electron DSH Desktop rc.3 / rc.5 的补丁与桥接不变。
+- **反爬拦截处理。** 拦截页识别收进一个分类器 `browser/anti-bot.ts`，页面内检测与 Web 代理共用：除 Cloudflare、reCAPTCHA、hCaptcha、Turnstile 外，还识别 PerimeterX「按住」、DataDome、滑块、百度安全验证、403/429 拒绝访问和 IP/网络封锁；只认可见的验证控件，登录页上的隐形 reCAPTCHA 不再被当成拦截。每个结果带 `recovery`（`takeover` 交给人工、`wait` 等待自动放行、`retry` 可重试、`environment` 环境限制）、建议和备用公开来源（站点 API、Bing / DuckDuckGo 搜索结果、Wayback Machine / archive.today 存档）。`dsh_browser_open` 遇到拒绝访问类拦截时暂停（默认 2.5 秒，`DSH_BROWSER_BLOCK_RETRY_MS` 可调）后在新会话中重试一次，人工验证和 IP 封锁从不重试；验证码一律不自动处理。
+- **去掉明显的自动化标记。** 启动参数加 `--disable-blink-features=AutomationControlled`，页面上的 `navigator.webdriver` 不再为 `true`；无头模式下插件自己创建的页面使用同版本的普通 `Chrome/` UA（去掉 `HeadlessChrome`），用户自己的标签页不改。有显示器时 `headless: auto` 仍使用可见窗口。
+- **Browser Use P0：动作后摘要。** `dsh_browser_code` 中每个动作（click、goto_url、type 等）的输出末尾多一行 `→`，说明动作后浏览器所处位置：导航到的 URL、新开或关闭的标签页、当前活动标签页；读取类调用不加。摘要通过 `list_tabs` 读取，它从不启动浏览器。
+- **Browser Use P0：`wait_for_new_tab(triggerFn?, timeoutMs?)` 与 `with_tab(tabId, fn)`。** 前者执行触发函数（如 `() => click('打开报告')`）并返回它新开的标签页 `{ id, url, active }`，不传触发函数时等待调用之后出现的新标签页；后者在指定标签页上运行 `fn`，结束（含抛错）后切回原标签页。标签页轮询不进入调用 trace。
+- **Browser Use P0：带标注的截图。** `dsh_browser_screenshot({ annotate: true })` / `screenshot({ annotate: true })` 仅在本次截图期间为视口内可交互元素绘制编号框，截图后立即移除，并返回 `elements: [{ id, x, y, role, label }]`（x/y 为视口 CSS 像素中心点，可直接用于 `click({ x, y })`）；不支持与 `fullPage` 同用。
+- **Browser Use P0：同源 iframe 与开放 Shadow DOM 遍历统一。** 新增页面侧共享遍历 `deep-dom`，`find`、按 CSS/文本定位、`wait_for_element`、`read({ selector })`、`scrape`、`scroll` 到选择器、`upload_file` 与标注截图都会进入开放 shadow root 和同源 iframe（跨源 iframe 与 closed shadow root 仍不可见）；iframe 内命中的坐标换算为顶层视口坐标。`find` 不再命中 `<script>` / `<style>` 中的文本。
+
+- **`dsh_browser_code` 超时或取消后保留已打印输出与已完成调用。** 之前 DSH 会把被取消调用的返回内容替换成 `tool call aborted`，已打印的输出因此丢失；现在由 `finalizeContent` 写回本单元的输出。单元停止时会先等仍在执行的调用结束（最多 5 秒），输出末尾和结构化结果的 `trace` 中列出每个调用的结果（`ok`、`error`、`interrupted`），避免与下一单元重叠，也便于判断哪些动作已经发生。
+- **快捷函数失败也抛出 `ToolCallError`。** `click`、`goto_url` 等与 `tools.*` 一样带 `toolName` 和 `code`。
+- **CI 同时验证 DSH 0.2.2-rc.3 与 0.2.3-alpha.2。** 两条线分别使用各自的 Cordis / Schemastery 版本组装工作区。
+- **工具错误带稳定代码。** `dsh_browser_*` 失败时抛出 `HarnessError`（`@deepseek-ai/dsh-error`），DSH 在 `tool/result` 与 PTC 程序中都能读到 `{ name, code }`：人工接管等待为 `BROWSER_TAKEOVER_PENDING`，未知工具组为 `BROWSER_UNKNOWN_TOOL_GROUP`，已有代码（如 `BROWSER_BRIDGE_VERSION_MISMATCH`）保留，其余为 `BROWSER_TOOL_FAILED`；消息文本不变。
+- **载体设置只读当前 `DSH_HOME`。** 删除了写死的 `D:/dsh-home` 回退路径。
+- **Node 引擎声明为 `^24.22.3 || >=26.13.1`**，与 DSH 0.2.3 一致；`engines.dsh` 仍为 `>=0.1.1-rc.2 <0.3.0`。
+- **第三方 DSH Desktop（[#62](https://github.com/wqty123/dsh-browser/issues/62)）明确不支持。** `dataelement/dsh-desktop` 同样名为 `dsh-desktop`，但入口是 electron-vite 的 `out/main/index.js`，没有桥接所挂接的 `lib/main.js` 主进程。状态检查与安装器现在点名拒绝并说明原因，不改动任何文件；请使用 DSH Web 或 DeepSeek Harness Desktop。
+- **宿主补丁仍只覆盖 DSH 0.2.2-rc.3 / rc.5。** 在 0.2.3-alpha.2 上它报告 `unsupported version` 且不写任何文件，插件使用自身的侧栏载体；这是有意保留的行为，0.2.3 正式版发布后再按其 Desktop 字节制作补丁规格。
+- CSS 已按 DSH 客户端模块的样式元数据挂载（`data-plugin` / `data-plugin-css`），会话状态未使用 `useSessionStatus`，Node PTC 的持久 REPL 说明已与 0.2.2-rc.5 起的行为一致，这三项无需改动。
+
+## 1.0.1（2026-11-23）
+
+### 修复：Windows / Tauri 上插件启用后代码执行失败（[#71](https://github.com/wqty123/dsh-browser/issues/71)）
+
+1.0.0 加载时把 `ELECTRON_NO_ASAR=1` 写进了宿主进程的 `process.env`。此后宿主启动的每个子进程都继承它：DSH Tauri 以 Electron-as-node 运行、内核打包在 asar 里，`dsh-subprocess-local` 的 Windows Job runner 读不到自己在 asar 里的入口，直接以退出码 1 结束，表现为 `Windows Job runner exited with exit code 1 before proving its managed range empty` 或 `write EPIPE`。现在插件不再改动宿主环境；只有插件自己启动的包管理子进程在各自的环境里带 `ELECTRON_NO_ASAR=1`。
+
+## 1.0.0（2026-11-22）— 自 0.5.8 以来的更新
+
+这是自上一次公开发布 [v0.5.8](https://github.com/wqty123/dsh-browser/releases/tag/v0.5.8) 以来的累计更新。0.6.x 和此前的 0.7.x 是开发版本，不需要逐个安装。
+
+### 侧栏面板与起始页
+
+浏览器面板有地址栏、前进／后退、刷新和对话内标签。空白标签提供起始页，可选择默认搜索引擎，也可添加、删除常用网址；快捷方式与 `session` 工具组中的 `dsh_browser_shortcuts` 共用同一列表。载体、桥接状态、安静模式、远程观看与引用选项集中在 **设置 → 浏览器**。
+
+### 浏览留在当前对话
+
+- **侧栏是默认载体。** Desktop 与 Web 的页面归发起操作的对话所有。旧设置 `auto`、`bundled` 现在也只使用侧栏；缺少能力时说明原因，不另开 Electron 窗口、下载运行时或切换到本机浏览器。
+- **桌面侧栏更贴合窗口。** 页面宽度随侧栏和显示缩放变化。支持原生视图的 Desktop 可以把真实子页接入同一侧栏，保留 opener、命名目标和关闭语义；切换对话时，可由宿主保持原侧栏渲染。
+- **Web 保留隔离。** 支持手动导航、文字选区引用与人工接管。普通新标签链接在同一侧栏打开，站点不能读取 DSH 应用的存储或会话凭据。Web 不提供原生 CDP，也不模拟依赖 opener 的子页。
+- **Chrome / Edge 仍是显式选项。** 默认使用 DSH 管理的独立配置。偏好个人浏览器时，可用扩展复用现有登录态；扩展不可用时，新会话固定使用独立配置的 CDP，清理不关闭个人窗口和原有标签。
+
+### 网页引用保留格式，也能回到原文
+
+在网页上划选内容，通过浮条加入对话。引用可保留段落、列表、链接、表格和公式；草稿里的引用可以预览、添加评论或移除。发送后只显示引用胶囊，不重复引用正文；悬停看保存的选区，点击 **回到原页面** 打开来源并定位。原标签已关闭时也可从引用重新打开来源；找不到原位置时仍可查看保存的预览。
+
+### Windows 与 macOS 桥接维护
+
+支持的 Desktop 安装可从 **设置 → 浏览器 → 卸载并重装** 退出、维护并重新启动。应用正常退出后才写入；正在进行的任务仍由 DSH 提示确认。随附的可选宿主补丁提供原生侧栏视图、子标签、后台渲染和主扩展。补丁按受支持的 DSH 0.2.2-rc.3 / rc.5 构建和备份校验，不能仅凭版本号判定兼容；不匹配的安装不会被强行改写。
+
+Desktop 原生侧栏和 Web 代理各自在同一 `DSH_HOME` 内保留侧栏站点登录状态；二者不互相复制，退出登录和 Cookie 到期仍然有效。
+
+### 常用工具直接用，复杂流程一次写
+
+- **按需加载。** 常用浏览器工具默认可用；用 `dsh_browser_load_tools` 加载表单、导航、调试或会话等工具组。
+- **两种批处理。** 固定步骤用 `dsh_browser_do`。标准模式的 `dsh_browser_code` 提供按任务隔离的 JavaScript REPL，可在后续单元复用变量；DSH PTC 模式默认用宿主 `run_code` 调用相同的浏览器工具。
+- **取消更可预期。** 独立读取可并行，动作按顺序执行，同任务的代码单元不会互相抢占。解构、函数声明和多行模板可正常用于单元；执行中取消或到时仍返回已打印内容。页面动作不会被自动撤销。
+
+### 升级提示
+
+Desktop 和 Web 各有独立 profile。从 0.5.8 升级时，在要升级的 profile 中先移除旧包、再添加 1.0.0；无需清空 `DSH_HOME`。更新 Desktop 后重新检查桥接状态；若部署禁止修改宿主文件，请不要使用宿主补丁。不支持的操作不会触发外部浏览器回退，登录、验证码和敏感确认仍由用户接管。
+
+**近期功能 PR：** [侧栏、引用与外部浏览器 #63](https://github.com/wqty123/dsh-browser/pull/63) · [Desktop 宿主能力 #64](https://github.com/wqty123/dsh-browser/pull/64) · [macOS 桥接 #65](https://github.com/wqty123/dsh-browser/pull/65) · [工具与批处理 #66](https://github.com/wqty123/dsh-browser/pull/66) · [REPL 稳定性 #67](https://github.com/wqty123/dsh-browser/pull/67)
+
+详细用法见[用户指南](docs/user-guide.md)和[兼容性与边界](docs/limitations.md)。
 
 ### 桌面端探测补上注册表与平台约定位置
+
+此项来自 [#49](https://github.com/wqty123/dsh-browser/pull/49)，已包含在 1.0.0 中。
 
 `findDesktopInstall` 与安装器的默认探测已改为多根扫描，但仍有两个真实安装看不见：
 
 - 自定义安装目录只记录在卸载登记表里，不读注册表就找不到（实测：`E:\Applications\DeepSeek Harness`，不设任何环境变量时返回 `undefined`）；
 - macOS / Linux 上多根扫描完全由 Windows 环境变量驱动，全为空，一律返回 `undefined`。
 
-现在在原有顺序之后追加两级来源：卸载登记表的 `InstallLocation`、平台的约定安装位置（macOS 的 `*.app/Contents`，Linux 的 `/opt`、`/usr/lib`、`~/.local/share`）。另外同时认可 `tools/install-web-plugin.mjs` 早已使用的 `DSH_DESKTOP_APP`（与 `DSH_DESKTOP_PATH` 并存）。
+现在在原有顺序之后追加两级来源：卸载登记表的 `InstallLocation`、平台的约定安装位置（macOS 的 `/Applications`、`~/Applications` 下的 `DeepSeek Harness.app` / `DSH Desktop.app`，Linux 的 `/opt`、`/usr/lib`、`~/.local/share`）。另外同时认可 `tools/install-web-plugin.mjs` 早已使用的 `DSH_DESKTOP_APP`（与 `DSH_DESKTOP_PATH` 并存）。
 
 每一处候选仍要通过 `readDesktopIdentity()`，放宽的只是"去哪找"，不是"什么算安装"；原有根仍然优先，残留的注册表值不会改掉正常安装的判定。两级新来源都做成可注入参数，供测试隔离。
 
 边界：macOS / Linux 的路径逻辑有测试覆盖，但**未在真机上端到端验证**。
+
+下列 0.6.x–0.7.x 条目是未发布的开发记录，保留曾尝试并回退的方案，不代表升级后仍提供这些行为。
+
+## 0.7.42（2026-11-20，本地开发记录）
+
+### 引擎画面载体的引入与回退
+
+上一版"不走代理"解决了渲染，却让侧栏读不到页面内容，引用只能靠工具用 `excerptText` 指定原文。这一版换一条路：页面在真实引擎里跑，侧栏按自己的尺寸与像素密度把它的画面画出来，输入一对一转发。
+
+- 点击、拖拽划选、滚轮、按键与输入法提交全部可用：输入法经隐藏输入框收集合成结果，提交后整段转发，中文一次输入不拆字。
+- 面板拉伸时重设引擎视口，页面按新尺寸重排，而不是缩放一张位图。
+- 页面弹窗不再被静默接受：`alert` / `confirm` / `prompt` 的内容回传并在画面内显示，十秒无回答自动接受，避免页面永久冻结。
+- 右键转发为可信指针，页面自定义的上下文菜单可以在画面里打开。
+- 复制粘贴桥接：`Ctrl+C` 读取引擎选区后写入剪贴板，`Ctrl+V` 读取剪贴板后整段键入。
+- 页内查找与缩放转发到引擎：宿主的查找只能搜到宿主文档（画面是一张图），改由引擎执行 `window.find` 与页面缩放。
+- 页面自己打开的窗口会被枚举成标签，点击即可切换。
+- 文件上传由宿主列目录代选（仅下载目录与当前工作区），选中后注入页面的 file input。
+- 画面状态可读数：右下角读出帧率、累计帧数、平均帧大小、最近帧时间与重连次数，并写回宿主日志，用于区分"引擎慢"与"链路断"。
+
+### 本轮修掉的七个实测缺陷
+
+- 引擎被判为自动化：`navigator.webdriver` 为真、UA 含 `HeadlessChrome`、`--disable-gpu` 让 WebGL 报 `SwiftShader`。三者全部消除后必应搜索链路正常。
+- 画面永远没有帧：`Page.startScreencast` 是页面级命令，但帧只发给启动它的那个 CDP 会话，订阅者退订后新连接即便启动成功也收不到。改为连接时夺取所有权（`Page.enable` → `stop` → `start`，被占用时重试）。
+- 画面整体冻结：上一版"开流前先停流"的修法里停止是异步的，会落在新的启动之后，导致没有任何帧流在跑。
+- 点击落点整体偏移：测量的是容器（412×996，含工具栏与标签条）而非画面本身（317×431）。改为优先测量画面区域。
+- 引用已落库但输入框胶囊不出现：归属会话取错，且引擎会话的标签名在装配时被丢弃，恒为 `default`。
+- 冷启动时永久显示"页面加载失败"：引擎还在启动，第一次请求被拒就把错误固定下来。改为首帧之前的一切失败都按"还在启动"静默重试。
+- 同一引擎的两个画面互相覆盖视口：保证一个引擎只有一个画面，接管时释放旧的。
+
+### 回退原因
+
+画面是位图：文字发虚、滚动与点击有停顿、拉伸只缩放位图而不重排，达不到"和原本的侧栏浏览器一样清晰、操作无延迟、拉伸重排"的验收线，整体回退。
+
+验收边界：实测覆盖引擎侧交互、必应搜索链路、拖拽划选与浮条、引用落库，以及独立探针宿主上的侧栏画面。未覆盖视频长时间播放与登录态跨重启；重排观感不合格正是回退原因。
+
+## 0.7.41（2026-11-20）
+
+### 面板读页的正文上限
+
+- 面板读取的正文上限从 4,000 字改为 400,000 字：热点榜、结果列表都在页面靠后位置，只留前 4,000 字时"划线取原文"一律报 `excerpt-not-found`。
+- `truncated` 不再由正文长度触发，只由元素数量触发。
+
+## 0.7.40（2026-11-20）
+
+### 直连渲染下的工具侧引用
+
+- panel 面（侧栏直连渲染）没有 CDP 会话，拿不到实时选区；本版让引用不依赖会话：用代理读回的页面正文构造冻结快照，于是"直连渲染 + 工具引用"同时成立。
+- 必须由调用方用 `excerptText` 指定原文；缺失时明确返回"panel 面没有实时选区"，找不到原文报 `excerpt-not-found`。
+- 已知边界：引用需要调用方给出原文，划选后直接进入输入框的能力在这一版并不存在。
+
+## 0.7.39（2026-11-20）
+
+### 面板 open 处理适配直连渲染
+
+- "工具打开了某页"的处理不再匹配 `/browser-view/guest` 形式的 iframe，只认插件自己的 `data-sidebar-browser-frame`。
+- 打开地址时 `frame.src` 直接设为真实地址，与上一版的渲染路径一致。
+
+## 0.7.38（2026-11-20）
+
+### 打开页面不再走代理（侧栏 iframe 直连真实地址）
+
+侧栏 iframe 曾把每个地址包进 `/browser-view/guest?u=…`，为的是让引用浮条能读到页面内容。代价是所有请求变成"服务端 fetch"：真实 Cookie、浏览器指纹、页面脚本都不存在，百度这类站点一律回人机验证页，而验证页依赖脚本与指纹，在代理里渲染不出来（白屏）。
+
+- 侧栏 iframe 改为直接加载原地址：页面按浏览器原生方式加载，脚本、登录态、验证都能完成。
+- 取舍写进代码注释：浏览优先；跨域 iframe 读不到页面内容，引用改由后续版本另行处理。
+
+边界：直连之后，浮条与实时选区在侧栏页面上不再可用，引用只能靠工具侧用 `excerptText` 指定原文（见 0.7.40）。这条边界与本版目的直接相关，不是遗漏。
+
+## 0.7.37（2026-11-20）
+
+### 人机验证页换成可读说明卡
+
+- 站点回挑战页时代理里渲染不出来，直接放行只会给一片白屏，连"发生了什么"都看不出。改为说明卡：写清侧栏通过同源代理加载、站点判定为自动化，并给出两个可执行下一步——打开该站首页、用系统浏览器打开同一地址。
+- 卡片脚注保留上游状态码，便于排查。
+
+## 0.7.36（2026-11-20）
+
+### open 记录有效期收紧
+
+- `OPEN_REQUEST_TTL_MS` 从 120 秒改为 10 秒：客户端两秒轮询一次，十秒足够送达；记录留得越久，"关掉侧栏后刷新又被拉起来"的窗口越大。
+
+## 0.7.35（2026-11-20）
+
+### 浏览器标签改为单实例
+
+- 标签定义 `multiple: true` 改为 `false`：`multiple: true` 会让宿主在每次 `openTabIn` 时铸一个新的 content id，于是"先打开百度、再搜索数独"变成新开一个标签、上一页被丢弃。浏览器标签按会话只有一个，新地址在原地导航。
+
+## 0.7.34（2026-11-20）
+
+### 面板读页改用真实桌面 UA
+
+- 面板读取页面时的请求头从自造标识 `dsh-builtin-browser/panel-reader` 换成真实桌面 Chrome UA，并补 `accept` 与 `accept-language`：自造 UA 会被站点当作爬虫直接拒绝。
+
+## 0.7.33（2026-11-20）
+
+### 反爬挑战识别与一次重试
+
+- 按内容识别挑战（`安全验证`、`wappass`、`cf-browser-verification`、`Just a moment`），命中后先取站点根补一次 Cookie、带上根的 Referer 重试一次；仍失败就把响应交给上层。
+- 判定不看罐子里有没有 Cookie：挑战页可能已经把上次的 Cookie 带上了。
+
+## 0.7.32（2026-11-20）
+
+### 预热结果判空
+
+- `warmed !== ''` 改为 `warmed !== undefined && warmed !== ''`：没有 Cookie 时函数返回 `undefined`，旧判空会把它当空串继续往下走。
+
+## 0.7.31（2026-11-20）
+
+### 预热请求的 URL 类型
+
+- 预热请求把 `URL` 对象改为 `.href` 字符串，避免运行期对 URL 对象做隐式字符串化的差异。
+
+## 0.7.30（2026-11-20）
+
+### 深链接预热
+
+- 直接拉 `https://host/s?…` 这类深层地址时，站点看到的是"没有站点 Cookie 的首跳"并回安全验证页。本版先取一次站点根，把服务端种的 Cookie 收进罐子、把 Referer 指向它，这次跳转就变成正常的站内导航。
+- 只在罐子里还没有该站 Cookie、且目标不是根路径时做一次。
+
+## 0.7.29（2026-11-20）
+
+### 还原 Referer
+
+- 页面内跳转的 Referer 会是我们自己的代理地址，对站点毫无意义。本版还原成"上一页的真实地址"，站点才当成站内导航处理。
+- 百度对 `/s?wd=…` 直接服务端拉取一律回安全验证；带上正确的 Referer 与首页 Cookie 后才会给结果页。
+
+## 0.7.28（2026-11-20）
+
+### open 记录改为按时间过期，不再由客户端清空
+
+- 取消上一版的"回执清空"：同一进程里可能有多个 DSH 窗口或标签页，先问到的那个把记录清空后，另一个窗口就再也看不到这次 open，表现成"工具说打开了、这边没打开"。
+- 改为只按时间过期（120 秒），每个客户端用 `sessionStorage` 各自记住"这条处理过了"，既不重放也不互相抢。
+
+## 0.7.27（2026-11-20）
+
+### open 重放的持久化与轮询节奏
+
+- "已处理的 open 时间戳"从内存搬进 `sessionStorage`：那份状态以前刷新即归零，而宿主仍留着上一次记录，于是页面一刷新就把已关闭的侧栏和网页重新打开。
+- 轮询改为页面不可见时不发请求、回到前台立刻补一次；节奏从 1.2 秒放宽到 2 秒。Web 端没有宿主到客户端的推送通道，这条通知只能由客户端来问，但不必在后台标签页里一直问。
+
+## 0.7.26（2026-11-20）
+
+### open 记录的回执清空
+
+- 客户端把 open 摆进侧栏标签后回执，宿主随即清空记录；没有回执时旧记录会在刷新或换标签页时被重放，把用户关掉的侧栏重新拉起来。
+- 新增 `clearLastOpen(at)`：只有记录的到达时间与回执一致时才清空。
+
+## 0.7.25（2026-11-20）
+
+### panel 面也能读到刚打开的页面
+
+- Web 壳上 `dsh_browser_open` 把地址交给侧栏而不启动载体会话，读工具因此看不到刚打开的页面，报"nothing is open in this task yet"。本版记下 panel 面的地址，读工具通过插件自己的代理读同一页。
+- 面板页读取独立成模块（`tool-browser/panel-page`），返回真实标题与元素列表，不再只给空壳。
+
+## 0.7.24（2026-11-20）
+
+### 表单中转带上真实地址
+
+- 表单中转脚本改由注入处传入真实页面地址（`formRelayScript(target.href)`），表单 `action` 的解析基准不再依赖注入顺序。
+
+## 0.7.23（2026-11-20）
+
+### 表单中转的基准地址
+
+- 表单中转脚本从 `data-dsh-guest-base` 读页面地址，解析 `action` 时以它为准而不是 `window.location.href`（后者在代理形态下是代理地址）。
+
+## 0.7.22（2026-11-20）
+
+### guest 代理改由根行注册
+
+- guest 代理的注册从 Electron 行移到根行（新增 `web-guest`）：Web 上 Electron 行可能被关闭，代理不能随之消失。
+
+## 0.7.21（2026-11-20）
+
+### 同源 guest 代理成形
+
+- 确立 guest 代理的完整形态：iframe 加载 `/browser-view/guest?u=…`，宿主取回页面、改写文档与子资源地址、注入引用浮条与表单中转，再从插件自己的源返回。frame 因此同源，选区、浮条与意图通道在 Web 上和在桌面 guest 里一样可用。
+- iframe 呈现层与代理同步修改。
+
+## 0.7.20（2026-11-20）
+
+### 胶囊删除键的语义与轮询自愈
+
+- 新增 `removeDraft` 文案（"从输入框移除这条引用"），胶囊内删除键改用它，与卡片上的"移除此条引用"区分。
+- 引用序号改按草稿里的 `reflections` 计数。新增 `pollingRequested`：只有显式 `start()` 之后，会话绑定才自动重起轮询。
+
+## 0.7.19（2026-11-20）
+
+### 胶囊行改注册进 `conversation.input.chips`
+
+- 胶囊行从 `conversation.input.overlay` 改到 `conversation.input.chips`：注册到 overlay 会让胶囊浮在输入框之上，占位文字与附件图片都会与它重叠（实测：胶囊出现时与占位文字重合，导入图片后图片盖住胶囊）。
+- 注册进 chips 后胶囊属于输入框内部布局，附件与文字排版随输入框一起走。
+
+## 0.7.18（2026-11-19）
+
+### 引用路由与客户端接线
+
+- 宿主侧引用路由与客户端入口同步调整。
+
+## 0.7.17（2026-11-19）
+
+### 删除键改用内联 SVG
+
+- 胶囊尾部的删除叉从 CSS 伪元素改为内联 SVG：伪元素与字形都曾导致它不可见（某些字体把 `✕` 渲染成圆点或方框，实测多次只看到灰点或什么都没有）。
+
+## 0.7.16（2026-11-19）
+
+### 删除键可用化
+
+- 胶囊尾部的装饰性灰点换成可点的删除键，位置就在原灰点处，不额外占位；叉先用 CSS 伪元素画（空元素，不依赖字形）。
+- 坞根节点加 `data-dock-build="0.7.15"`，便于在页面上确认挂载的是哪一版坞。
+
+## 0.7.14（2026-11-19）
+
+### 胶囊独立成行
+
+- 胶囊行改为独立一行（`width: 100%` + 下边距），此前胶囊压住了输入框的占位文字（截图里两行字重叠）。
+
+## 0.7.13（2026-11-19）
+
+### 引用坞整体打磨
+
+- 引用坞的样式、装配、运行时与回复链接桥一并调整。
+
+## 0.7.12（2026-11-19）
+
+### 发送后退役胶囊、只插标记行、Web 的"回到原文"
+
+- 每次坞渲染把当前草稿交给运行时：草稿由非空变空即"消息已被接受"，退役本会话的引用。此前发完消息输入框里还留着上一次的胶囊。
+- 只往编辑器插入标记行，不插入引文正文：消息里出现整段原文属于信息泄露；标记行已能让草稿非空（"只有引用也能发"），引文本身保存在引用快照里。
+- Web 形态（同源代理）没有浏览器会话，宿主的 reveal 只能回答 `session-unavailable`；这时用快照原文拼 `#:~:text=` 打开页面，由浏览器原生高亮——这是 Web 端"点胶囊回原文"唯一可靠的路径。此前胶囊里没有内容、点击报"侧栏网页不存在"。
+
+## 0.7.11（2026-11-19）
+
+### 幂等改为双指纹
+
+- 一次划选会生成多条完全相同的引用：会话级指纹在页面侧拿到的会话 id 不一致时失效。改为两条指纹（会话级 + 跨会话兜底"页面 + 文本 + 评论"），且只对用户手选生效——agent 工具允许合法地重复抓同一段文本。
+
+## 0.7.10（2026-11-19）
+
+### 重复投递的合并窗口放宽
+
+- 捕获幂等窗口从 5 秒改为 30 秒：页面侧同一次确认可能在更长的间隔里被发两次。
+
+## 0.7.9（2026-11-19）
+
+### 插入前先让编辑器拿到光标
+
+- 确认按钮是在侧栏 iframe 里点的，那一刻焦点不在输入框，`insertQuote` 会静默失败（引文与标记都没进草稿）。新增 `focusEditor()`，插入前先把光标放回编辑器。
+
+## 0.7.8（2026-11-19）
+
+### 捕获幂等与插入限次
+
+- 引用服务加捕获幂等：同会话、同页面、同文本、同评论在短窗内重复投递时直接返回既有引用。页面侧同一次确认可能被发两次（bridge 与 queue 各一次、点击与表单各一次），没有这层幂等，一次划选就会生成多张卡，表现为引用数量持续增长。
+- 插入引文加 `MAX_INSERT_ATTEMPTS = 3` 限次重试：插入可能因编辑器未聚焦或修订号刚变而失败，但绝不能每轮都试，否则引文每秒叠加一条。
+
+## 0.7.7（2026-11-19）
+
+### 地址栏跟随页内跳转、插入账本持久化
+
+- 新增 `recordObserved()`：页内点链接后 iframe 已显示新文档，应用却不知道地址；本版把已知地址换成观测值，地址栏才跟得上，也不再提示"URL 已变化"。
+- 草稿 store 增加 `inserted` 账本并持久化：dock 重挂载（切会话、热替换）会重建运行时实例，内存记账随之清空，同一条投递被反复插进草稿——草稿里出现一整屏引号就是这么来的。
+
+## 0.7.6（2026-11-19）
+
+### 浮条定位、选区可见性与 iframe 高度
+
+- 浮条定位首选选区第一行的矩形（`getClientRects()[0]`）：旧实现先折叠再按一个单元扩一格，跨块选区时 `endContainer` 是元素节点，扩一格得到整块高度，浮条据此判断"上方放不下"并被压到面板底部。
+- 选区整体在视口外时不显示浮条：那种位置只会被夹到面板边缘，看起来就是"浮条卡在底部"。
+- iframe 显式 `width/height: 100%`：它是替换元素，绝对定位下 `height: auto` 会退回固有高度（150px）；尺寸由父盒决定后，页面加载的内容变化不再回流到侧栏锚定高度，`ResizeObserver loop completed with undelivered notifications.` 那条往返随之消失。
+
+## 0.7.5（2026-11-19）
+
+### 投递泵提前启动、错误可见、标记行一次插入
+
+- 投递泵移到任何可选集成之前启动：旧顺序把它放在最后，后面任何一步（可选 `uiConversation.userText` 注册等）抛错时，坞已渲染、会话也绑好了，唯独轮询没起来——现象是引用卡片永不出现、发送一直禁用，而外层 try/catch 把它吞成静默失败。
+- 投递循环体的异常改为写一行可读诊断，以前是静默的。
+- 标记行与引文一次插入：分两次插入时第二次会因编辑器修订号变化而失败，结果消息里只剩一段普通引文、没有"引用来源"胶囊。部件判别字段用 `type` 而不是 `kind`。
+
+## 0.7.4（2026-11-19）
+
+### 恢复按钮、guest 会话应答、去掉文档属性写入
+
+- `restore()` 的目标改为 `restoreTarget ?? currentBrowserTarget(checkpoint)`：卡片由视图算出、快照里的目标在"本 occurrence 已带 url"时是 `undefined`，两处各算一遍就会出现"卡片在、点了没反应"。
+- guest 页需要知道这条引用属于哪个会话。旧实现把应答放在设置面板里，只在设置页打开时才成立；本版由客户端半自己应答 `postMessage` 询问，挂起会话未绑定时的询问，会话切换后再推给已加载的 iframe。
+- 移除 `document.documentElement.dataset.dshChips` 的写入：它没有读方，却每次渲染都改 `<html>` 属性，导致整篇文档样式失效、布局重算、所有 `ResizeObserver` 收到通知，最终报 `ResizeObserver loop completed with undelivered notifications.`（dev 下直接红屏）。
+- 引用卡片的定位改为直写节点样式：走 `setState` 会重新渲染卡片，而"能改变测量几何的渲染"正是 measure→render→measure 的死循环。
+
+## 0.7.3（2026-11-18）
+
+### 运行期拦截新窗口点击
+
+- 静态改写会把 `target="_blank"` 换成 `_self`，但仍有页面在运行期用脚本写 target、或链接在改写之后才插入。本版在捕获阶段拦下这类点击，强制在本 iframe 内导航，否则点一下就会新开窗口跳出侧栏。
+
+## 0.7.2（2026-11-18）
+
+### 引用客户端整体并入侧栏客户端
+
+- `reference/client/**` 的 31 个文件迁到 `client/reference/client/**`：引用坞自此属于侧栏客户端的一部分，而不是并列的独立客户端；主入口的 import 改为相对路径。
+- 同批落地的模块包括回复侧的 `dsh-browser-ref:` 链接渲染（不写系统 `href`，避免自定义 scheme 被 markdown 消毒或协议处理器接管）、草稿引用适配、有序提交、待投递队列，以及 production 装配（卡片、资产存储、可用性、协议、样式、HTTP 传输、回复链接桥、用户文本规则、多语言文案）。
+
+## 0.7.1（2026-11-17）
+
+- 仅版本号变更，源码无改动。
+
+## 0.7.0（2026-11-17）
+
+- 仅版本号变更，源码无改动（相对 0.6.5）。
+
+## 0.6.5（2026-11-17）
+
+- 仅版本号变更，源码无改动。
+
+## 0.6.4（2026-11-16）
+
+### 注册隔离与 require 注入
+
+- 侧栏出现"浏览器入口和设置页同时消失"。原因是客户端 `apply` 里前一个注册抛错会掐断后续注册：引用坞挂载失败时，同一 `apply` 里的侧栏标签与设置页注册一起失效。改为每个注册各自隔离。
+- 设置面板改为显式注入一个只认 `react` 的 `require`：dev 下客户端半是 vite 直接加载的原生 ESM，环境里没有 `require`，直接引用会在 `apply` 里抛 `TypeError`。
+
+## 0.6.3（2026-11-16）
+
+### 起始页脱离客户端半
+
+- 起始页从 `client/startpage` 移到包根 `startpage`：它注册的是宿主侧的起始页偏好（布局版本、默认搜索引擎、搜索引擎列表、快捷方式 schema 与上限），不再依赖客户端打包。
+
+## 0.6.2（2026-11-16）
+
+### 侧栏设置面板
+
+- 迁入后设置页里缺少本插件的具体设置分节（载体选择、就绪状态、桥接维护、静音模式、远程观看、引用开关）。新增 `client/settings`（`index` + 2846 行的 `panel`）：把旧插件的 ModuleLoader bundle 机械移植成普通导出函数，注册进设置页的 `settings.section`，渲染宿主 `/dsh-builtin-browser/settings` 的设置文档并回写补丁。
+- 宿主那份设置文件仍是唯一事实来源，面板不可用时也能手改。
+
+## 0.6.1（2026-11-16）
+
+- 仅版本号变更，源码无改动。
+
+## 0.6.0（2026-11-16）
+
+### 迁入 monorepo 并引入载体抽象层
+
+以 0.5.8 为基线迁入 `packages/web/dsh-builtin-browser`：0.5.8 的 46 个源文件全部保留，新增 79 个文件，共 125 个。
+
+- 页面与呈现分离：页面（导航、历史、持久化）与呈现（iframe / Electron webview）各自独立，侧栏界面只依赖页面模型。
+- 侧栏标签的页面、标题、控制器、持久化成为独立模块，标签切换与恢复不依赖具体载体。
+- iframe 与 Electron webview 两种呈现并存，由宿主按可用的载体选择。
+
+记录边界：本版新增的 79 个文件里，有一部分是把已有实现按新框架重写，而非全部为新增能力；侧栏与引用坞的既有外观在这一版之后才逐步恢复。0.6.0–0.7.41 的条目依据 `npm pack` 产物的内容级差异与当时的技术结论复原；0.7.42 是本次会话的一手记录。
 
 ## 0.5.8（2026-11-07）
 
@@ -1839,7 +2293,7 @@ Windows 上补了 `%LOCALAPPDATA%` 的用户级安装位置(Chrome 的安装器�
 | `src/types/electron-shim.d.ts` | 补充 `setWindowOpenHandler` / `loadURL` 类型 |
 | `tsconfig.json` | 移除 `allowImportingTsExtensions` / `rewriteRelativeImportExtensions`(修 .d.ts 产物) |
 | `lib/**` | 全部按新源码重新构建 |
-| `README.md`、`README.en.md`、`docs/architecture.md`、`docs/tool-reference.md`、`docs/user-guide.md` | 修正过时表述(测试脚本、版本号),补充下载准入、`downloadDir`、弹窗行为、RPC 认证说明 |
+| `README.md`、`README.en.md`、`dev-docs/architecture.md`、`docs/tool-reference.md`、`docs/user-guide.md` | 修正过时表述(测试脚本、版本号),补充下载准入、`downloadDir`、弹窗行为、RPC 认证说明 |
 
 ---
 

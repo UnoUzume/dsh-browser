@@ -1,3 +1,4 @@
+import { LOOPBACK_IPV4 } from '../../assets/browser-policy.mjs'
 import { readFileSync } from 'node:fs'
 /**
  * Transport for the desktop shell's browser bridge: one long-lived connection to a
@@ -20,6 +21,19 @@ import { readFileSync } from 'node:fs'
  */
 
 import { connect, type Socket } from 'node:net'
+import { performance } from 'node:perf_hooks'
+import type { BrowserSessionWireId, BrowserTabWireId } from '../browser/handles.ts'
+import { bridgePackageError } from '../bridge-compatibility.ts'
+
+export type BridgeRequest =
+  | { readonly op: 'version' }
+  | { readonly op: 'list'; readonly handle?: BrowserSessionWireId }
+  | { readonly op: 'collapseSidebar' | 'releaseSession'; readonly handle: BrowserSessionWireId; readonly closePages?: boolean }
+  | { readonly op: 'ensureSidebar'; readonly handle: BrowserTabWireId; readonly deadline: number; readonly transactionId: string; readonly url?: string; readonly attachOnly?: boolean }
+  | { readonly op: 'cancelSidebar'; readonly handle: BrowserTabWireId; readonly transactionId: string }
+  | { readonly op: 'adoptPage' | 'closePage' | 'showTab' | 'releaseTab'; readonly handle: BrowserTabWireId }
+  | { readonly op: 'download'; readonly handle: BrowserTabWireId; readonly url: string; readonly savePath: string }
+  | { readonly op: 'cdp'; readonly handle: BrowserTabWireId; readonly method: string; readonly params?: Record<string, unknown>; readonly deadline?: number }
 
 /** Where the shell publishes its bridge endpoint. */
 export interface BridgeEndpoint {
@@ -87,7 +101,8 @@ export const ENDPOINT_STALE_AFTER_MS = ENDPOINT_TTL_MS
  */
 export class BridgeConnection {
   private socket: Socket | undefined
-  private buffer = ''
+  private chunks: Buffer[] = []
+  private bufferedBytes = 0
   /** Outstanding requests by id. */
   private readonly pending = new Map<number, PendingCall>()
   /** Ids of the requests sent on the current socket, oldest first. */
@@ -95,19 +110,22 @@ export class BridgeConnection {
   private nextId = 1
   /** True once this connection may only have one request in flight at a time. */
   private serialisable = false
+  /** True once the bridge has proven that it echoes request ids, so one expired request can be forgotten safely. */
+  private correlated = false
   /** True once the shell behind this connection has been reported gone. */
   private lostNotified = false
-
-  /**
-   * @param endpoint - the shell's published bridge endpoint.
-   * @param endpointPath - where that endpoint is republished, so a moved port can be followed.
-   * @param onLost - called once when this connection concludes the shell behind it is gone.
-   */
+  private endpoint: BridgeEndpoint
+  private readonly endpointPath?: string
+  private readonly onLost?: () => void
   constructor(
-    private endpoint: BridgeEndpoint,
-    private readonly endpointPath?: string,
-    private readonly onLost?: () => void,
-  ) {}
+    endpoint: BridgeEndpoint,
+    endpointPath?: string,
+    onLost?: () => void,
+  ) {
+    this.endpoint = endpoint
+    this.endpointPath = endpointPath
+    this.onLost = onLost
+  }
 
   /**
    * Re-read the published endpoint, and adopt it if the shell has moved.
@@ -171,25 +189,42 @@ export class BridgeConnection {
    * @param timeoutMs - how long to wait for the answer before dropping the socket.
    * @returns the bridge's answer.
    */
-  async call(request: Record<string, unknown>, timeoutMs = 20_000): Promise<Record<string, unknown>> {
-    // One re-dial, and only for the case this exists for: a socket that has already carried
-    // an id-less answer cannot have a second request in flight, because two outstanding
-    // requests would be matched by position — the swap this correlation prevents. It is a
-    // straight-line re-dial rather than a retry loop: an earlier revision re-entered call()
-    // from inside its own promise executor, which left an orphaned pending entry behind and,
-    // when the condition could not clear, spun until the process ran out of heap.
-    // Follow the shell if its bridge moved to a new port (see refreshEndpoint).
+  async call(request: BridgeRequest, timeoutMs = 20_000): Promise<Record<string, unknown>> {
     this.refreshEndpoint()
-    // The shell behind this connection is gone, and the endpoint file says so. Refusing here is
-    // what turns a permanent ECONNREFUSED into one named error the surface can act on — by
-    // falling back to the browser it hosts itself, instead of dialling a dead port until DSH is
-    // restarted.
     if (this.lostNotified) {
       throw new Error(
         'dsh-builtin-browser: the desktop shell that backed this browser has exited '
         + '(its published endpoint stopped being refreshed)',
       )
     }
+    const hadSocket = this.socket !== undefined
+    const attemptedEndpoint = this.endpoint
+    const startedAt = performance.now()
+    try {
+      return await this.sendOnce(request, timeoutMs)
+    } catch (error) {
+      // Idempotent read-only probes can safely retry once when a reused socket dropped
+      // or the bridge moved to a new ephemeral port mid-flight.
+      if (!isIdempotentRead(request) || this.lostNotified || !isTransientSocketFailure(error)) {
+        throw error
+      }
+      this.refreshEndpoint()
+      const rotated = this.endpoint !== attemptedEndpoint
+      if (this.lostNotified || (!rotated && !hadSocket)) throw error
+      const remainingMs = timeoutMs - (performance.now() - startedAt)
+      if (remainingMs <= 0) throw error
+      return await this.sendOnce(request, remainingMs)
+    }
+  }
+
+  /** Send one attempt on the current socket without automatic retry. */
+  private async sendOnce(request: BridgeRequest, timeoutMs: number): Promise<Record<string, unknown>> {
+    // One re-dial, and only for the case this exists for: a socket that has already carried
+    // an id-less answer cannot have a second request in flight, because two outstanding
+    // requests would be matched by position — the swap this correlation prevents. It is a
+    // straight-line re-dial rather than a retry loop: an earlier revision re-entered call()
+    // from inside its own promise executor, which left an orphaned pending entry behind and,
+    // when the condition could not clear, spun until the process ran out of heap.
     let socket = this.ensureSocket()
     if (this.serialisable && this.queue.length > 0) {
       this.reset(new Error('dsh-builtin-browser: bridge connection reopened so replies stay attributable'))
@@ -204,18 +239,11 @@ export class BridgeConnection {
       this.queue.push(id)
       const timer = setTimeout(() => {
         const error = new Error(`dsh-builtin-browser: bridge timed out after ${timeoutMs}ms`)
-        // An unanswered request desynchronises the stream for an id-less bridge, and leaves one
-        // outstanding for one that echoes ids — either way the next call should start on a
-        // fresh socket. Only when THIS request's socket is still the live one: tearing down the
-        // REPLACEMENT because an abandoned request timed out would break whatever is using it.
-        //
-        // This test used to read `this.pending.has(id) && this.socket === socket`, with
-        // `forget(id)` on the line above it — and forget() is what removes the entry that `has`
-        // was looking for, so the condition was false every single time and the rebuild never
-        // ran. A timed-out call therefore left the desynchronised socket in place, and every
-        // later call inherited exactly the ambiguity this reset exists to clear. Deciding
-        // before forgetting is the whole fix; the `else` still drops the stale entry.
-        if (this.socket === socket) this.reset(error)
+        // An unanswered request desynchronises the stream for an id-less bridge, so that
+        // transport must be rebuilt. Once the bridge has echoed request ids, the timeout is
+        // local to this request: forgetting it is enough, and dropping the shared socket would
+        // fail unrelated operations that are still inside their own deadlines.
+        if (this.socket === socket && !this.correlated) this.reset(error)
         else this.forget(id)
         // reset() already rejected this entry through its wrapper when it ran, so this is
         // either the only rejection or a no-op that guarantees the caller settles.
@@ -243,15 +271,15 @@ export class BridgeConnection {
   /** The live socket, connecting and authenticating it on first use. */
   private ensureSocket(): Socket {
     if (this.socket !== undefined) return this.socket
-    const socket = connect({ host: '127.0.0.1', port: this.endpoint.port })
-    socket.setEncoding('utf8')
-    socket.on('data', chunk => this.onData(String(chunk)))
+    const socket = connect({ host: LOOPBACK_IPV4, port: this.endpoint.port })
+    socket.on('data', chunk => this.onData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')))
     // Both handlers pass the socket they belong to, so a late event from a socket that was
     // already replaced cannot tear down its successor: 'close' still fires for a socket that
     // was removed mid-recycle, and acting on it there would kill a perfectly good connection.
     socket.on('error', error => this.socketFailed(socket, error))
     socket.on('close', () => this.socketFailed(socket, new Error('dsh-builtin-browser: bridge connection closed')))
-    this.buffer = ''
+    this.chunks = []
+    this.bufferedBytes = 0
     this.socket = socket
     socket.write(JSON.stringify({ token: this.endpoint.token }) + '\n')
     return socket
@@ -264,23 +292,42 @@ export class BridgeConnection {
   }
 
   /** Resolve queued requests by id, or in order when the bridge does not echo one. */
-  private onData(chunk: string): void {
-    this.buffer += chunk
+  private onData(chunk: Buffer): void {
+    if (chunk.length === 0) return
     // A peer that never sends a newline must not grow this buffer without bound. Failing
     // the connection is the honest outcome: the caller gets an error naming the cap, while
     // the next call dials a fresh socket.
-    if (this.buffer.length > MAX_BUFFER_BYTES) {
-      this.buffer = ''
+    if (this.bufferedBytes + chunk.length > MAX_BUFFER_BYTES) {
+      this.chunks = []
+      this.bufferedBytes = 0
       this.reset(new Error(`dsh-builtin-browser: bridge reply exceeded ${String(MAX_BUFFER_BYTES)} bytes`))
       return
     }
-    let newline = this.buffer.indexOf('\n')
+    const lines: string[] = []
+    let start = 0
+    let newline = chunk.indexOf(0x0a, start)
     while (newline !== -1) {
-      const line = this.buffer.slice(0, newline).trim()
-      this.buffer = this.buffer.slice(newline + 1)
-      newline = this.buffer.indexOf('\n')
+      const tail = chunk.subarray(start, newline)
+      if (this.chunks.length === 0) {
+        lines.push(tail.toString('utf8').trim())
+      } else {
+        this.chunks.push(tail)
+        lines.push(Buffer.concat(this.chunks, this.bufferedBytes + tail.length).toString('utf8').trim())
+        this.chunks = []
+        this.bufferedBytes = 0
+      }
+      start = newline + 1
+      newline = chunk.indexOf(0x0a, start)
+    }
+    if (start < chunk.length) {
+      const rest = start === 0 ? chunk : chunk.subarray(start)
+      this.chunks.push(rest)
+      this.bufferedBytes += rest.length
+    }
+    for (const line of lines) {
       if (line === '') continue
       const echoed = echoOf(line)
+      if (echoed !== undefined) this.correlated = true
       const id = echoed ?? this.queue[0]
       if (id === undefined) {
         // Nothing is waiting for this answer: the peer is answering something this socket
@@ -301,6 +348,11 @@ export class BridgeConnection {
       }
       try {
         const answer = JSON.parse(line) as Record<string, unknown>
+        const packageError = bridgePackageError(answer)
+        if (packageError !== undefined) {
+          entry.reject(packageError)
+          continue
+        }
         // A rejected token means the shell restarted with a new one, so this socket
         // can never succeed again: answer (the caller needs the error) and drop it,
         // so the next call dials afresh instead of retrying a doomed credential.
@@ -331,7 +383,8 @@ export class BridgeConnection {
       socket.removeAllListeners()
       socket.destroy()
     }
-    this.buffer = ''
+    this.chunks = []
+    this.bufferedBytes = 0
     this.queue.length = 0
     const pending = [...this.pending.values()]
     this.pending.clear()
@@ -364,4 +417,17 @@ function echoOf(line: string): number | undefined {
     // reports the parse failure itself.
     return undefined
   }
+}
+
+/** Whether a request is side-effect-free and safe to replay once after a transport drop. */
+function isIdempotentRead(request: BridgeRequest): boolean {
+  return request.op === 'version' || request.op === 'list'
+}
+
+/** Whether an error reflects a dropped or rotated transport rather than a timeout or protocol error. */
+function isTransientSocketFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const code = (error as NodeJS.ErrnoException).code
+  if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ECONNREFUSED') return true
+  return /bridge connection closed|the bridge moved/u.test(error.message)
 }

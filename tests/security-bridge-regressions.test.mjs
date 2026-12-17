@@ -7,6 +7,10 @@ import { pathToFileURL } from 'node:url'
 import { EventEmitter, once } from 'node:events'
 import { connect } from 'node:net'
 import { spawnSync } from 'node:child_process'
+import { browserSessionHandle, sessionWireId, tabWireId } from '../lib/browser/handles.js'
+const scope = browserSessionHandle('session-a', 'browser:security')
+const session = sessionWireId(scope)
+const wire = tab => tabWireId({ ...scope, tab })
 
 const directory = mkdtempSync(join(tmpdir(), 'bridge-regressions-'))
 const source = readFileSync(new URL('../desktop-bridge/plugin-browser-bridge.js', import.meta.url), 'utf8')
@@ -14,18 +18,19 @@ const stubbed = source.replace(/import \{([^}]+)\} from ['"]electron['"]/, 'cons
 const contents = []
 const closed = []
 globalThis.__electronStub__ = { app: new EventEmitter(), webContents: { getAllWebContents: () => contents, fromId: id => contents.find(c => c.id === id) } }
-writeFileSync(join(directory, 'bridge.mjs'), stubbed + '\nexport { handle, claims };\n')
-const { handle, claims, start, stop } = await import(pathToFileURL(join(directory, 'bridge.mjs')))
+writeFileSync(join(directory, 'bridge.mjs'), stubbed + '\nexport { handle, handles };\n')
+writeFileSync(join(directory, 'guest-proxy.mjs'), readFileSync(new URL('../desktop-bridge/guest-proxy.mjs', import.meta.url)))
+writeFileSync(join(directory, 'native-guests.mjs'), readFileSync(new URL('../desktop-bridge/native-guests.mjs', import.meta.url)))
+writeFileSync(join(directory, 'download-commit.mjs'), readFileSync(new URL('../desktop-bridge/download-commit.mjs', import.meta.url)))
+writeFileSync(join(directory, 'download-electron-network.mjs'), readFileSync(new URL('../desktop-bridge/download-electron-network.mjs', import.meta.url)))
+writeFileSync(join(directory, 'webview-autofill.mjs'), readFileSync(new URL('../desktop-bridge/webview-autofill.mjs', import.meta.url)))
+writeFileSync(join(directory, 'autofill-inpage-source.mjs'), readFileSync(new URL('../desktop-bridge/autofill-inpage-source.mjs', import.meta.url)))
+const { handle, handles, start, stop } = await import(pathToFileURL(join(directory, 'bridge.mjs')))
 const guest = id => ({ id, getType: () => 'webview', getURL: () => `https://page${id}.example/`, getTitle: () => 'identical title', isDestroyed: () => closed.includes(id), debugger: { isAttached: () => true, sendCommand: async () => ({}) } })
 const shell = { id: 1, getType: () => 'window', getURL: () => 'dsh-app://app/', getTitle: () => 'DSH', isDestroyed: () => false,
   executeJavaScript: async expression => {
     if (expression.includes('api.panelGuests')) return JSON.stringify(expression.includes('session-a') ? [2, 3] : [4])
     if (expression.includes('api.closePanelGuest')) { const id = expression.includes(', 3)') ? 3 : 2; closed.push(id); return JSON.stringify({ ok: true, closed: 1 }) }
-    // The shell page's panel roots, as the client half publishes them: one panel here, for
-    // session-a, with a webview frame.
-    if (expression.includes('data-sidebar-right-session')) {
-      return JSON.stringify({ shown: ['session-a'], owners: ['session-a'], frame: 'webview' })
-    }
     return 'none'
   },
 }
@@ -84,43 +89,34 @@ test('authentication and a larger first command may arrive in the same TCP chunk
   }
 })
 
-test('list claims only the requested panel guests, including that panel popups', async () => {
-  claims.clear(); closed.length = 0
+test('list handles only the requested panel guests, including that panel popups', async () => {
+  handles.clear(); closed.length = 0
   contents.splice(0, contents.length, shell, guest(2), guest(3), guest(4))
-  const answer = await handle({ op: 'list', owner: 'session-a' })
-  assert.deepEqual(answer.sidebar.map(g => g.id), [2, 3])
-  assert.equal(claims.get(3), 'session-a')
-  assert.equal(claims.has(4), false)
+  const answer = await handle({ op: 'list', handle: session })
+  assert.deepEqual(answer.sidebar.map(g => g.url), ['https://page2.example/', 'https://page3.example/'])
+  assert.ok(answer.sidebar.every(page => handles.get(page.id).owner === 'session-a'))
+  assert.ok([...handles.values()].every(entry => entry.guest.id !== 4))
 })
 
 test('closePage uses guest identity within its panel even for duplicate titles', async () => {
-  claims.clear(); closed.length = 0
+  handles.clear(); closed.length = 0
   contents.splice(0, contents.length, shell, guest(2), guest(3), guest(4))
-  const answer = await handle({ op: 'closePage', id: 3, owner: 'session-a' })
+  const pages = await handle({ op: 'list', handle: session })
+  const answer = await handle({ op: 'closePage', handle: pages.sidebar.find(page => page.url === 'https://page3.example/').id })
   assert.equal(answer.closed, 1)
   assert.deepEqual(closed, [3])
-  await assert.rejects(handle({ op: 'closePage', id: 4, owner: 'session-a' }), /belong|panel/)
+  await assert.rejects(handle({ op: 'closePage', handle: wire('foreign') }), /stale/)
 })
 
-test('a shell page that cannot answer scripts reports the ledger, not an error', async () => {
-  // Measured on a DSH NEXT shell whose executeJavaScript answers "Script failed to execute" for
-  // every script: every `list` failed, so the plugin could not see the page it was driving. The
-  // ledger is the authority on who holds a page; the renderer only corroborates it.
+test('a missing client identity API exposes no unclaimed guest and rejects stale handles', async () => {
   const evaluate = shell.executeJavaScript
+  handles.clear()
   contents.splice(0, contents.length, shell, guest(2), guest(4))
-  shell.executeJavaScript = async () => { throw new Error('Script failed to execute') }
-  claims.clear()
-  claims.set(2, 'session-a')
-  closed.length = 0
+  shell.executeJavaScript = async () => { throw new Error('identity API unavailable; refresh or upgrade the browser plugin client') }
   try {
-    const answer = await handle({ op: 'list', owner: 'session-a' })
-    assert.deepEqual(answer.sidebar.map(g => g.id), [2], 'the page this conversation holds is still listed')
-    assert.equal(claims.has(4), false, 'and an unclaimed page is never attached to it')
-    assert.notEqual(answer.frame, 'webview', 'the frame kind is unknown rather than invented')
-    // Drives that need proof still refuse rather than acting on an unproven page: the part of
-    // this contract that must not weaken is "an unclaimed page is never driven", not the wording.
-    await assert.rejects(handle({ op: 'closePage', id: 4, owner: 'session-a' }))
-    assert.deepEqual(closed, [], 'and nothing was closed on that refusal')
+    const answer = await handle({ op: 'list', handle: session })
+    assert.deepEqual(answer.sidebar, [])
+    await assert.rejects(handle({ op: 'closePage', handle: wire('foreign') }), error => error.code === 'BROWSER_HANDLE_STALE')
   } finally { shell.executeJavaScript = evaluate }
 })
 

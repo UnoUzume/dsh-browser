@@ -15,6 +15,8 @@
 
 /** Plugin identity for the root row (the composition surface is the subpath rows). */
 
+import type { Context } from '@deepseek-ai/cordis'
+
 export const name = 'dsh-builtin-browser'
 
 /**
@@ -24,11 +26,19 @@ export const name = 'dsh-builtin-browser'
  * client scan finds no row to resolve `dsh.client` from, and the settings panel
  * never reaches the browser (the plugin works, its client half is invisible).
  */
-export function apply(): void {
+import { registerWebGuest } from './web-guest.ts'
+
+/**
+ * The root line performs only carrier-independent assembly: the sidebar guest proxy must always exist and
+ * must not depend on the Electron line.
+ * @param ctx - plugin container.
+ */
+export function apply(ctx: Context): void {
+  registerWebGuest(ctx)
 }
 
 
-export { BrowserError } from './browser/types.js'
+export { BrowserError } from './browser/types.ts'
 export type {
   BrowserA11yNode,
   BrowserA11yRequest,
@@ -50,6 +60,7 @@ export type {
   BrowserGetValueResult,
   BrowserNavigateRequest,
   BrowserOpenRequest,
+  BrowserOperationJournal,
   BrowserProvider,
   BrowserScrapeField,
   BrowserScrapeRequest,
@@ -65,9 +76,38 @@ export type {
   BrowserSnapshotResult,
   BrowserTab,
   BrowserTypeRequest,
+  BrowserVisitedHistoryReader,
   ExportedCookie,
-} from './browser/types.js'
-export { BrowserRuntime } from './browser/runtime.js'
-export { ElectronBrowserProvider } from './browser-electron/provider.js'
-export type { ElectronBrowserViewHost, ElectronViewHandle } from './browser-electron/provider.js'
-export { RemoteElectronViewHost, defaultHostMainPath } from './browser-electron/remote-host.js'
+} from './browser/types.ts'
+export { BrowserRuntime } from './browser/runtime.ts'
+export { BrowserReferenceService, createReferenceService, summarizeReference } from './browser-reference/service.ts'
+export type {
+  BrowserReferenceDraftAdapter,
+  CaptureFailure,
+  CaptureOutcome,
+  CaptureRequest,
+  ReferenceHost,
+  ReferenceSummary,
+  RevealOutcome,
+  RevealPartResult,
+} from './browser-reference/service.ts'
+export type {
+  BrowserReference,
+  BrowserReferenceCarrier,
+  BrowserReferenceEntry,
+  BrowserReferenceOrigin,
+  BrowserReferencePart,
+  ImageAnchor,
+  ImageReferencePart,
+  TableAnchor,
+  TableCellRun,
+  TableCellSnapshot,
+  TableReferencePart,
+  TableSnapshot,
+  TextQuoteAnchor,
+  TextReferencePart,
+} from './browser-reference/types.ts'
+export { manifestHashOf, ReferenceStore, referenceStorePath } from './browser-reference/store.ts'
+export { buildTextAnchor, findTextQuote } from './browser-reference/text-quote.ts'
+export { ElectronBrowserProvider } from './browser-electron/provider.ts'
+export type { ElectronBrowserViewHost, ElectronViewHandle } from './browser-electron/provider.ts'

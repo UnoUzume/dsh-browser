@@ -21,15 +21,6 @@ import { findDesktopInstall, readBridgeStatus } from '../lib/browser-electron/br
 import { MAIN_BODY, makePackedInstall as packedFixture, makeUnpackedInstall as unpackedFixture, writeAsar } from './fake-asar.mjs'
 import { createInstallerSandbox } from './helpers/installer-sandbox.mjs'
 
-/**
- * The two discovery sources that are answered by the machine, closed for these fixtures.
- *
- * Discovery also consults the Windows uninstall registry and the platform's convention locations, so a
- * test asserting "this directory is not an install" must not be answered by the developer's own.
- */
-const noRegistry = () => []
-const noConventions = () => []
-
 const sandbox = createInstallerSandbox()
 after(() => sandbox.close())
 const makePackedInstall = options => packedFixture({ ...options, fixtureRoot: sandbox.root })
@@ -147,7 +138,7 @@ test('identity and the running-target refusal precede writes', () => {
   const identityAt = source.indexOf('const identity = verifyDesktopIdentity(installRoot)')
   const runningAt = source.indexOf('if (shellProcesses(installRoot).length !== 0)')
   const deleteAt = source.indexOf('rmSync(appDir')
-  const writeAt = source.indexOf('copyFileSync(bridgeSource, bridgeTarget)')
+  const writeAt = source.indexOf('installBridgeLoader()', runningAt + 1)
   assert.ok(identityAt !== -1, 'the installer verifies identity')
   assert.ok(runningAt !== -1 && identityAt < runningAt, 'identity is checked before inspecting a running target')
   assert.ok(runningAt < deleteAt && runningAt < writeAt, 'a running target is refused before any write')
@@ -208,13 +199,13 @@ test('discovery skips a foreign app even when its product directory is named lik
     writeFileSync(join(impostor, 'resources', 'app', 'lib', 'main.js'), MAIN_BODY)
     writeFileSync(join(impostor, 'resources', 'app', 'package.json'), JSON.stringify({ name: 'unrelated-meeting-app' }))
 
-    assert.equal(findDesktopInstall(base, noRegistry, noConventions), undefined, 'a name-bearing product directory is not proof')
+    assert.equal(findDesktopInstall(base, () => [], () => []), undefined, 'a name-bearing product directory is not proof')
 
     const real = join(base, 'Programs', 'DSH Desktop')
     mkdirSync(join(real, 'resources', 'app', 'lib'), { recursive: true })
     writeFileSync(join(real, 'resources', 'app', 'lib', 'main.js'), MAIN_BODY)
     writeFileSync(join(real, 'resources', 'app', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-desktop' }))
-    assert.equal(findDesktopInstall(base, noRegistry, noConventions), real, 'and the real one is still found')
+    assert.equal(findDesktopInstall(base), real, 'and the real one is still found')
   } finally {
     rmSync(base, { recursive: true, force: true })
   }
@@ -292,5 +283,35 @@ test('an archive with no manifest inside is refused rather than assumed', () => 
     assert.match(identity.reason, /package\.json/)
   } finally {
     rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('issue #62: the third-party out/main/index.js Desktop is named and refused, and nothing changes', () => {
+  // dataelement/dsh-desktop calls itself `dsh-desktop` (an accepted name) but is an electron-vite
+  // build whose entry is out/main/index.js; the bridge's main-process hook targets lib/main.js.
+  for (const packed of [true, false]) {
+    const root = sandbox.temp('dsh-install-issue62-')
+    try {
+      const manifest = JSON.stringify({ name: 'dsh-desktop', version: '0.12.1', main: './out/main/index.js' })
+      if (packed) {
+        writeAsar(join(root, 'resources', 'app.asar'), { 'package.json': manifest, 'out/main/index.js': 'console.log(1)\n' })
+      } else {
+        mkdirSync(join(root, 'resources', 'app', 'out', 'main'), { recursive: true })
+        writeFileSync(join(root, 'resources', 'app', 'package.json'), manifest)
+        writeFileSync(join(root, 'resources', 'app', 'out', 'main', 'index.js'), 'console.log(1)\n')
+      }
+      const before = snapshot(root)
+      const identity = readDesktopIdentity(root)
+      assert.equal(identity.ok, false)
+      assert.match(identity.reason, /out\/main\/index\.js instead of lib\/main\.js/)
+      assert.match(identity.reason, /issue #62/)
+
+      const result = run([root])
+      assert.equal(result.code, 1)
+      assert.match(result.out, /issue #62/, 'the installer gives the same reason')
+      assert.deepEqual(snapshot(root), before, 'byte-for-byte unchanged')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   }
 })

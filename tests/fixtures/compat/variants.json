@@ -1,0 +1,843 @@
+{
+  "schema": "dsh.browser.compat-variant-matrix/v1",
+  "baseline": "official-supported.full",
+  "fixtures": {
+    "official-supported.url-only-child-tabs": {
+      "input": {"shell":"official-supported","scope":"urlOnlyChildTabs","system":"standard","settings":"defaults"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":true,"surface":"desktop-bridge","reasonCode":"host-official-supported"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"]},
+        "childTabs": {"version":1,"modes":["url-only"],"methods":["onRequested"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:3e964badb1d2c1faa1624dd2eeefc67c78b7b55aa527069f9c5c75f17f1b7f5b",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:3450dae02f416f2cfa233c94ef121482ce752767b740b6af3a0992a3ce510045",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":23,"degraded":1,"unavailable":2,"unknown":0},
+      "decisionChanges": {"sidebar.childTabs":"degraded:native-child-unavailable"},
+      "carrierStatusChanges": {"sidebar.childTabs":"degraded"}
+    },
+    "official-supported.no-child-tabs": {
+      "input": {"shell":"official-supported","scope":"noChildTabs","system":"standard","settings":"defaults"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":true,"surface":"desktop-bridge","reasonCode":"host-official-supported"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:885a1a64d32b901b5cc3b292a5213cc55822cc2a105def72405370340deb99ce",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:728d2685d4fbf8d75672e90ad7b1fbba6db1d17eafd9b60fad675cf945a1fe16",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":23,"degraded":0,"unavailable":3,"unknown":0},
+      "decisionChanges": {"sidebar.childTabs":"unavailable:native-child-unavailable"},
+      "carrierStatusChanges": {"sidebar.childTabs":"unavailable"}
+    },
+    "official-supported.legacy-bridge": {
+      "input": {"shell":"official-supported","scope":"legacyBridge","system":"standard","settings":"defaults"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":true,"surface":"desktop-bridge","reasonCode":"host-official-supported"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {"browserBridge":{"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]}},
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:99d5f9a55dd3d4e45a5722a99ae95be1670f23f80c4886504e3fd5f7017a0ed3",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:a7151d8c30814e30c3bef6f44a3e9352fb6a3ae7a6cd58f01c00b436c8cfa0b9",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":21,"degraded":0,"unavailable":4,"unknown":1},
+      "decisionChanges": {
+        "browser.takeover": "unknown:carrier-capability-unknown",
+        "sidebar.nativeViews": "unavailable:native-surface-unavailable",
+        "sidebar.childTabs": "unavailable:native-child-unavailable"
+      },
+      "carrierStatusChanges": {
+        "sidebar.nativeViews": "unavailable",
+        "sidebar.childTabs": "unavailable",
+        "sidebar.cdp": "unknown",
+        "sidebar.liveSnapshot": "unknown",
+        "sidebar.screenshot": "unknown",
+        "sidebar.interaction": "unknown",
+        "sidebar.download": "unknown",
+        "sidebar.cookies": "unknown",
+        "sidebar.tabs": "unknown",
+        "sidebar.referenceCapture": "unknown",
+        "sidebar.visible-controllable-carrier": "unknown"
+      }
+    },
+    "official-supported.bridge-absent": {
+      "input": {"shell":"official-supported","scope":"absent","system":"standard","settings":"defaults"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":true,"surface":"desktop-bridge","reasonCode":"host-official-supported"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {},
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:81cb47d1e346f85949d0a9ebb2b9a19e01d077abb1c5843499145a36be1e4bd2",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:18a481f8d52c67c3fae746ecf5a09c24b7f3f95f0d3e69ff2d4e35b14b8cd785",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":17,"degraded":0,"unavailable":2,"unknown":7},
+      "decisionChanges": {
+        "panel.open": "unknown:carrier-capability-unknown",
+        "panel.navigate": "unknown:carrier-capability-unknown",
+        "reference.manual": "unknown:carrier-capability-unknown",
+        "browser.takeover": "unknown:carrier-capability-unknown",
+        "sidebar.acquire": "unknown:carrier-capability-unknown",
+        "sidebar.nativeViews": "unknown:carrier-capability-unknown",
+        "sidebar.childTabs": "unknown:native-child-unavailable"
+      },
+      "carrierStatusChanges": {
+        "sidebar.sidebar": "unknown",
+        "sidebar.panel": "unknown",
+        "sidebar.panel-navigation": "unknown",
+        "sidebar.reference-service": "unknown",
+        "sidebar.nativeViews": "unknown",
+        "sidebar.childTabs": "unknown",
+        "sidebar.cdp": "unknown",
+        "sidebar.liveSnapshot": "unknown",
+        "sidebar.screenshot": "unknown",
+        "sidebar.interaction": "unknown",
+        "sidebar.download": "unknown",
+        "sidebar.cookies": "unknown",
+        "sidebar.tabs": "unknown",
+        "sidebar.referenceCapture": "unknown",
+        "sidebar.visible-controllable-carrier": "unknown"
+      }
+    },
+    "official-supported.unpatchable": {
+      "input": {"shell":"official-unpatchable","scope":"full","system":"standard","settings":"defaults"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":false,"surface":"desktop-bridge","reasonCode":"host-official-unpatchable"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell; patch target read-only","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot","openReservedTab"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"],"persistentSession":true},
+        "childTabs": {"version":2,"modes":["native-opener"],"methods":["adopt","onClosed","onCreated","registerOwner"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:b1349a66f15cd39b49a98ca3d39e238147cd930cc536f91e0a2332ccfcaa0155",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:1a041b9a0d335f5e66effda599a7b5782013fd82b406b60b7db91350165ff99f",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":23,"degraded":0,"unavailable":3,"unknown":0},
+      "decisionChanges": {"maintenance.patch":"unavailable:host-official-unpatchable"},
+      "carrierStatusChanges": {}
+    },
+    "tauri.full": {
+      "input": {"shell":"tauri","scope":"full","system":"standard","settings":"defaults"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "tauri",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "<host-root>/electron-rs",
+        "patch": {"allowed":true,"surface":"tauri-host","reasonCode":"host-tauri-patchable"},
+        "evidence": [
+          {"source":"desktop-shell","confidence":"verified","detail":"tauri fixture shell","at":"2026-01-01T00:00:00.000Z"},
+          {"source":"tauri-runtime","confidence":"probed","detail":"running=true","at":"2026-01-01T00:00:00.000Z"}
+        ]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot","openReservedTab"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"],"persistentSession":true},
+        "childTabs": {"version":2,"modes":["native-opener"],"methods":["adopt","onClosed","onCreated","registerOwner"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:6ba0bb82ed0e9c1df885d18193ca3a27391c304df1c3ce41aa0f3ab6522a4040",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:3f205137b0fed356390589749a8db7363e35833c81ebee5fd4a5fef2b375024b",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":24,"degraded":0,"unavailable":2,"unknown":0},
+      "decisionChanges": {},
+      "carrierStatusChanges": {}
+    },
+    "tauri.bridge-absent": {
+      "input": {"shell":"tauri","scope":"absent","system":"standard","settings":"defaults"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "tauri",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "<host-root>/electron-rs",
+        "patch": {"allowed":true,"surface":"tauri-host","reasonCode":"host-tauri-patchable"},
+        "evidence": [
+          {"source":"desktop-shell","confidence":"verified","detail":"tauri fixture shell","at":"2026-01-01T00:00:00.000Z"},
+          {"source":"tauri-runtime","confidence":"probed","detail":"running=true","at":"2026-01-01T00:00:00.000Z"}
+        ]
+      },
+      "protocols": {},
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:d62467474bb45601a6679bd1b6be8c358a4a73f08a319d3b9458999c181bc542",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:e91af2571d0e8c437b3689098f769a1db5f9c90122bdd9561775686f865dd640",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":17,"degraded":0,"unavailable":2,"unknown":7},
+      "decisionChanges": {
+        "panel.open": "unknown:carrier-capability-unknown",
+        "panel.navigate": "unknown:carrier-capability-unknown",
+        "reference.manual": "unknown:carrier-capability-unknown",
+        "browser.takeover": "unknown:carrier-capability-unknown",
+        "sidebar.acquire": "unknown:carrier-capability-unknown",
+        "sidebar.nativeViews": "unknown:carrier-capability-unknown",
+        "sidebar.childTabs": "unknown:native-child-unavailable"
+      },
+      "carrierStatusChanges": {
+        "sidebar.sidebar": "unknown",
+        "sidebar.panel": "unknown",
+        "sidebar.panel-navigation": "unknown",
+        "sidebar.reference-service": "unknown",
+        "sidebar.nativeViews": "unknown",
+        "sidebar.childTabs": "unknown",
+        "sidebar.cdp": "unknown",
+        "sidebar.liveSnapshot": "unknown",
+        "sidebar.screenshot": "unknown",
+        "sidebar.interaction": "unknown",
+        "sidebar.download": "unknown",
+        "sidebar.cookies": "unknown",
+        "sidebar.tabs": "unknown",
+        "sidebar.referenceCapture": "unknown",
+        "sidebar.visible-controllable-carrier": "unknown"
+      }
+    },
+    "third-party-shell.bridge-present": {
+      "input": {"shell":"third-party-shell","scope":"full","system":"standard","settings":"defaults"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "third-party-shell",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":false,"surface":"none","reasonCode":"host-third-party-readonly"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"third-party-shell fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot","openReservedTab"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"],"persistentSession":true},
+        "childTabs": {"version":2,"modes":["native-opener"],"methods":["adopt","onClosed","onCreated","registerOwner"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:afef9751a5cd627739bcf94d20098f57c376b94e4ed08054bb7a634efa3cd952",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:84b409431c6dfa414bc8938651804ed23c1b21a20d1bbb5b1ec7922af9e737a4",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":23,"degraded":0,"unavailable":3,"unknown":0},
+      "decisionChanges": {"maintenance.patch":"unavailable:host-third-party-readonly"},
+      "carrierStatusChanges": {}
+    },
+    "third-party-shell.bridge-absent": {
+      "input": {"shell":"third-party-shell","scope":"absent","system":"standard","settings":"defaults"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "third-party-shell",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":false,"surface":"none","reasonCode":"host-third-party-readonly"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"third-party-shell fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {},
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:e6dcab2d8ac325cac9b930fb5104c971027e83bb1e4508eb3def5f46297cc8af",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:2088b4ebaf5c29ea1e1d4dcbc3a651b318ad5cc1b4b378816e2bee9609541541",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":16,"degraded":0,"unavailable":6,"unknown":4},
+      "decisionChanges": {
+        "panel.open": "unknown:carrier-capability-unknown",
+        "panel.navigate": "unknown:carrier-capability-unknown",
+        "reference.manual": "unknown:carrier-capability-unknown",
+        "browser.takeover": "unknown:carrier-capability-unknown",
+        "sidebar.acquire": "unavailable:carrier-capability-unavailable",
+        "sidebar.nativeViews": "unavailable:native-surface-unavailable",
+        "sidebar.childTabs": "unavailable:native-child-unavailable",
+        "maintenance.patch": "unavailable:host-third-party-readonly"
+      },
+      "carrierStatusChanges": {
+        "sidebar.sidebar": "unavailable",
+        "sidebar.panel": "unavailable",
+        "sidebar.panel-navigation": "unavailable",
+        "sidebar.reference-service": "unavailable",
+        "sidebar.nativeViews": "unavailable",
+        "sidebar.childTabs": "unavailable",
+        "sidebar.cdp": "unavailable",
+        "sidebar.liveSnapshot": "unavailable",
+        "sidebar.screenshot": "unavailable",
+        "sidebar.interaction": "unavailable",
+        "sidebar.download": "unavailable",
+        "sidebar.cookies": "unavailable",
+        "sidebar.tabs": "unavailable",
+        "sidebar.referenceCapture": "unavailable",
+        "sidebar.visible-controllable-carrier": "unavailable"
+      }
+    },
+    "web.panel": {
+      "input": {"shell":"none","scope":"absent","system":"standard","settings":"defaults","web":true},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "web",
+        "os": "linux",
+        "arch": "x64",
+        "patch": {"allowed":false,"surface":"web-client","reasonCode":"host-web-patch-not-probed"},
+        "evidence": [
+          {"source":"desktop-shell","confidence":"absent","detail":"no desktop shell fixture","at":"2026-01-01T00:00:00.000Z"},
+          {"source":"web-client","confidence":"inferred","detail":"host is the web client; patchable=undefined","at":"2026-01-01T00:00:00.000Z"}
+        ]
+      },
+      "protocols": {},
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:4626fd006936a944fc0a790f1d2175505b431d0d7a21b4f667797558cf492098",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:24403134dcd0864775c49588e8313a820dd39c80c0826e59be12c453a4cc0f66",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":20,"degraded":0,"unavailable":6,"unknown":0},
+      "decisionChanges": {
+        "sidebar.acquire": "unavailable:native-sidebar-host-not-applicable",
+        "sidebar.nativeViews": "unavailable:native-sidebar-host-not-applicable",
+        "sidebar.childTabs": "unavailable:native-sidebar-host-not-applicable",
+        "maintenance.patch": "unavailable:host-web-patch-not-probed"
+      },
+      "carrierStatusChanges": {
+        "sidebar.sidebar": "unavailable",
+        "sidebar.panel": "unavailable",
+        "sidebar.panel-navigation": "unavailable",
+        "sidebar.reference-service": "unavailable",
+        "sidebar.nativeViews": "unavailable",
+        "sidebar.childTabs": "unavailable",
+        "sidebar.cdp": "unavailable",
+        "sidebar.liveSnapshot": "unavailable",
+        "sidebar.screenshot": "unavailable",
+        "sidebar.interaction": "unavailable",
+        "sidebar.download": "unavailable",
+        "sidebar.cookies": "unavailable",
+        "sidebar.tabs": "unavailable",
+        "sidebar.referenceCapture": "unavailable",
+        "sidebar.visible-controllable-carrier": "unavailable",
+        "webPanel.panel": "available",
+        "webPanel.panel-navigation": "available",
+        "webPanel.reference-service": "available",
+        "webPanel.cdp": "available",
+        "webPanel.liveSnapshot": "available",
+        "webPanel.interaction": "available",
+        "webPanel.referenceCapture": "available",
+        "webPanel.visible-controllable-carrier": "available"
+      }
+    },
+    "web.no-system-browser": {
+      "input": {"shell":"none","scope":"absent","system":"none","settings":"defaults","web":true},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "web",
+        "os": "linux",
+        "arch": "x64",
+        "patch": {"allowed":false,"surface":"web-client","reasonCode":"host-web-patch-not-probed"},
+        "evidence": [
+          {"source":"desktop-shell","confidence":"absent","detail":"no desktop shell fixture","at":"2026-01-01T00:00:00.000Z"},
+          {"source":"web-client","confidence":"inferred","detail":"host is the web client; patchable=undefined","at":"2026-01-01T00:00:00.000Z"}
+        ]
+      },
+      "protocols": {},
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:f8c3fa7c7244084a6a80cc2834c4a78206961558ddb89e60f2d67865bc5ee3f3",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:fe506bf4db5734bac55782e18fa0e2906fcfc58680ab6eba6e784256be67eadb",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":16,"degraded":0,"unavailable":10,"unknown":0},
+      "decisionChanges": {
+        "browser.screenshot": "unavailable:carrier-capability-unavailable",
+        "browser.download": "unavailable:carrier-capability-unavailable",
+        "browser.auth": "unavailable:carrier-capability-unavailable",
+        "browser.tabs": "unavailable:carrier-capability-unavailable",
+        "sidebar.acquire": "unavailable:native-sidebar-host-not-applicable",
+        "sidebar.nativeViews": "unavailable:native-sidebar-host-not-applicable",
+        "sidebar.childTabs": "unavailable:native-sidebar-host-not-applicable",
+        "maintenance.patch": "unavailable:host-web-patch-not-probed"
+      },
+      "carrierStatusChanges": {
+        "sidebar.sidebar": "unavailable",
+        "sidebar.panel": "unavailable",
+        "sidebar.panel-navigation": "unavailable",
+        "sidebar.reference-service": "unavailable",
+        "sidebar.nativeViews": "unavailable",
+        "sidebar.childTabs": "unavailable",
+        "sidebar.cdp": "unavailable",
+        "sidebar.liveSnapshot": "unavailable",
+        "sidebar.screenshot": "unavailable",
+        "sidebar.interaction": "unavailable",
+        "sidebar.download": "unavailable",
+        "sidebar.cookies": "unavailable",
+        "sidebar.tabs": "unavailable",
+        "sidebar.referenceCapture": "unavailable",
+        "sidebar.visible-controllable-carrier": "unavailable",
+        "webPanel.panel": "available",
+        "webPanel.panel-navigation": "available",
+        "webPanel.reference-service": "available",
+        "webPanel.cdp": "available",
+        "webPanel.liveSnapshot": "available",
+        "webPanel.interaction": "available",
+        "webPanel.referenceCapture": "available",
+        "webPanel.visible-controllable-carrier": "available",
+        "chrome.cdp": "unavailable",
+        "chrome.liveSnapshot": "unavailable",
+        "chrome.screenshot": "unavailable",
+        "chrome.interaction": "unavailable",
+        "chrome.download": "unavailable",
+        "chrome.cookies": "unavailable",
+        "chrome.tabs": "unavailable",
+        "chrome.referenceCapture": "unavailable",
+        "chrome.visible-controllable-carrier": "unavailable",
+        "electron.cdp": "unavailable",
+        "electron.liveSnapshot": "unavailable",
+        "electron.screenshot": "unavailable",
+        "electron.interaction": "unavailable",
+        "electron.download": "unavailable",
+        "electron.cookies": "unavailable",
+        "electron.tabs": "unavailable",
+        "electron.referenceCapture": "unavailable",
+        "electron.visible-controllable-carrier": "unavailable"
+      }
+    },
+    "no-host.standard": {
+      "input": {"shell":"none","scope":"absent","system":"standard","settings":"defaults","webPanelPresent":false},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "none",
+        "os": "linux",
+        "arch": "x64",
+        "patch": {"allowed":false,"surface":"none","reasonCode":"host-absent"},
+        "evidence": [{"source":"desktop-shell","confidence":"absent","detail":"no desktop shell fixture","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {},
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:d90417a1ccfe41bab0322154e836a6e31bc8f1f6eb2e319ad73d22a4fdd0b3c4",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:5713b40e23bfe5fa36f6734adfda9f2030e2fcd5f9ced61b92d0de39f1e2535b",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":16,"degraded":0,"unavailable":9,"unknown":1},
+      "decisionChanges": {
+        "panel.open": "unavailable:panel-unavailable",
+        "panel.navigate": "unavailable:panel-unavailable",
+        "reference.manual": "unavailable:carrier-capability-unavailable",
+        "browser.takeover": "unknown:carrier-capability-unknown",
+        "sidebar.acquire": "unavailable:native-sidebar-host-not-applicable",
+        "sidebar.nativeViews": "unavailable:native-sidebar-host-not-applicable",
+        "sidebar.childTabs": "unavailable:native-sidebar-host-not-applicable",
+        "maintenance.patch": "unavailable:host-absent"
+      },
+      "carrierStatusChanges": {
+        "sidebar.sidebar": "unavailable",
+        "sidebar.panel": "unavailable",
+        "sidebar.panel-navigation": "unavailable",
+        "sidebar.reference-service": "unavailable",
+        "sidebar.nativeViews": "unavailable",
+        "sidebar.childTabs": "unavailable",
+        "sidebar.cdp": "unavailable",
+        "sidebar.liveSnapshot": "unavailable",
+        "sidebar.screenshot": "unavailable",
+        "sidebar.interaction": "unavailable",
+        "sidebar.download": "unavailable",
+        "sidebar.cookies": "unavailable",
+        "sidebar.tabs": "unavailable",
+        "sidebar.referenceCapture": "unavailable",
+        "sidebar.visible-controllable-carrier": "unavailable",
+        "webPanel.panel": "unavailable",
+        "webPanel.panel-navigation": "unavailable",
+        "webPanel.reference-service": "unavailable",
+        "webPanel.cdp": "unavailable",
+        "webPanel.liveSnapshot": "unavailable",
+        "webPanel.interaction": "unavailable",
+        "webPanel.referenceCapture": "unavailable",
+        "webPanel.visible-controllable-carrier": "unavailable"
+      }
+    },
+    "no-host.unprobed": {
+      "input": {"shell":"none","scope":"absent","system":"unprobed","settings":"defaults"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "none",
+        "os": "linux",
+        "arch": "x64",
+        "patch": {"allowed":false,"surface":"none","reasonCode":"host-absent"},
+        "evidence": [{"source":"desktop-shell","confidence":"absent","detail":"no desktop shell fixture","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {},
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:92a0230c013331f81fffbeec93993f5919535e93949c1fcf05b2bd84bbf5cb9e",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:b918e8b0b67e9916770430f86062b7b5ea850d8322d48f257ef0f0bb1647a369",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":6,"degraded":0,"unavailable":6,"unknown":14},
+      "decisionChanges": {
+        "panel.open": "unknown:carrier-capability-unknown",
+        "panel.navigate": "unknown:carrier-capability-unknown",
+        "reference.manual": "unknown:carrier-capability-unknown",
+        "browser.navigate": "unknown:carrier-capability-unknown",
+        "browser.observe": "unknown:carrier-capability-unknown",
+        "browser.screenshot": "unknown:carrier-capability-unknown",
+        "browser.interaction": "unknown:carrier-capability-unknown",
+        "browser.executionEngine": "unknown:carrier-capability-unknown",
+        "browser.download": "unknown:carrier-capability-unknown",
+        "browser.auth": "unknown:carrier-capability-unknown",
+        "browser.tabs": "unknown:carrier-capability-unknown",
+        "browser.session": "unknown:carrier-capability-unknown",
+        "browser.takeover": "unknown:carrier-capability-unknown",
+        "reference.capture": "unknown:carrier-capability-unknown",
+        "sidebar.acquire": "unavailable:native-sidebar-host-not-applicable",
+        "sidebar.nativeViews": "unavailable:native-sidebar-host-not-applicable",
+        "sidebar.childTabs": "unavailable:native-sidebar-host-not-applicable",
+        "maintenance.patch": "unavailable:host-absent"
+      },
+      "carrierStatusChanges": {
+        "sidebar.sidebar": "unavailable",
+        "sidebar.panel": "unavailable",
+        "sidebar.panel-navigation": "unavailable",
+        "sidebar.reference-service": "unavailable",
+        "sidebar.nativeViews": "unavailable",
+        "sidebar.childTabs": "unavailable",
+        "sidebar.cdp": "unavailable",
+        "sidebar.liveSnapshot": "unavailable",
+        "sidebar.screenshot": "unavailable",
+        "sidebar.interaction": "unavailable",
+        "sidebar.download": "unavailable",
+        "sidebar.cookies": "unavailable",
+        "sidebar.tabs": "unavailable",
+        "sidebar.referenceCapture": "unavailable",
+        "sidebar.visible-controllable-carrier": "unavailable",
+        "chrome.cdp": "unknown",
+        "chrome.liveSnapshot": "unknown",
+        "chrome.screenshot": "unknown",
+        "chrome.interaction": "unknown",
+        "chrome.download": "unknown",
+        "chrome.cookies": "unknown",
+        "chrome.tabs": "unknown",
+        "chrome.referenceCapture": "unknown",
+        "edge.cdp": "unknown",
+        "edge.liveSnapshot": "unknown",
+        "edge.screenshot": "unknown",
+        "edge.interaction": "unknown",
+        "edge.download": "unknown",
+        "edge.cookies": "unknown",
+        "edge.tabs": "unknown",
+        "edge.referenceCapture": "unknown",
+        "edge.visible-controllable-carrier": "unknown"
+      }
+    },
+    "gates.execute-off": {
+      "input": {"shell":"official-supported","scope":"full","system":"standard","settings":"execute-off"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":true,"surface":"desktop-bridge","reasonCode":"host-official-supported"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot","openReservedTab"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"],"persistentSession":true},
+        "childTabs": {"version":2,"modes":["native-opener"],"methods":["adopt","onClosed","onCreated","registerOwner"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:4275476903bb40af1ab0fe914f8f7f32656790a409e83059c5051122ecdacd67",
+        "settingsHash": "sha256:467b4d600f20f8a8a5b09774112f2da928a8f40035f7a5b7d8c84aa161a21f76",
+        "capabilityHash": "sha256:898d9393f0c1acbafe491b575141df1f3e737b5dc6c683f76b39308f5e23a5b9",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":24,"degraded":0,"unavailable":2,"unknown":0},
+      "decisionChanges": {},
+      "carrierStatusChanges": {}
+    },
+    "gates.password-fill-confirm": {
+      "input": {"shell":"official-supported","scope":"full","system":"standard","settings":"password-fill-confirm"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":true,"surface":"desktop-bridge","reasonCode":"host-official-supported"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot","openReservedTab"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"],"persistentSession":true},
+        "childTabs": {"version":2,"modes":["native-opener"],"methods":["adopt","onClosed","onCreated","registerOwner"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:ed326e39b003b5c34f041946e170ed707b788729e96dbcffef6dc2c2c642aef4",
+        "settingsHash": "sha256:6e3eb64a974844274d13698079e16baf1a861e33ab108dca1fed47c2d7b5aca9",
+        "capabilityHash": "sha256:898d9393f0c1acbafe491b575141df1f3e737b5dc6c683f76b39308f5e23a5b9",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":true,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":25,"degraded":0,"unavailable":1,"unknown":0},
+      "decisionChanges": {"browser.passwordFill":"available:carrier-capability-available"},
+      "carrierStatusChanges": {}
+    },
+    "gates.download-off": {
+      "input": {"shell":"official-supported","scope":"full","system":"standard","settings":"download-off"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":true,"surface":"desktop-bridge","reasonCode":"host-official-supported"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot","openReservedTab"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"],"persistentSession":true},
+        "childTabs": {"version":2,"modes":["native-opener"],"methods":["adopt","onClosed","onCreated","registerOwner"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:a5bf50b43f0b97bd30768a91667a0adeaa408f8de5a00f73c875da166f58cc49",
+        "settingsHash": "sha256:774021351c27aa76cbe7bd2a3877e60bb5565f284bb5fb25ffee16d942c8dec6",
+        "capabilityHash": "sha256:898d9393f0c1acbafe491b575141df1f3e737b5dc6c683f76b39308f5e23a5b9",
+        "gates": {"execute":false,"download":false,"credentialRead":true,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":23,"degraded":0,"unavailable":3,"unknown":0},
+      "decisionChanges": {"browser.download":"unavailable:download-gate-off"},
+      "carrierStatusChanges": {}
+    },
+    "gates.credential-read-off": {
+      "input": {"shell":"official-supported","scope":"full","system":"standard","settings":"credential-read-off"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":true,"surface":"desktop-bridge","reasonCode":"host-official-supported"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot","openReservedTab"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"],"persistentSession":true},
+        "childTabs": {"version":2,"modes":["native-opener"],"methods":["adopt","onClosed","onCreated","registerOwner"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:6adfdec2f4c430bd9d3ecc1368e9f95c877584fc078a3e7f8118659668c3bc6f",
+        "settingsHash": "sha256:efc3d18e795d04bd184de1bbb9ae8d88e54999441a9e789a76c9ae14294f2eac",
+        "capabilityHash": "sha256:898d9393f0c1acbafe491b575141df1f3e737b5dc6c683f76b39308f5e23a5b9",
+        "gates": {"execute":false,"download":true,"credentialRead":false,"credentialWrite":true,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":23,"degraded":0,"unavailable":3,"unknown":0},
+      "decisionChanges": {"browser.auth":"unavailable:credential-read-gate-off"},
+      "carrierStatusChanges": {}
+    },
+    "gates.credential-write-off": {
+      "input": {"shell":"official-supported","scope":"full","system":"standard","settings":"credential-write-off"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":true,"surface":"desktop-bridge","reasonCode":"host-official-supported"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot","openReservedTab"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"],"persistentSession":true},
+        "childTabs": {"version":2,"modes":["native-opener"],"methods":["adopt","onClosed","onCreated","registerOwner"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:411a616dfa5c9fde0708cb5a4efc789d296b717562dfb21ab6e85db242518442",
+        "settingsHash": "sha256:72b0eb96a81eedda3487fdde70d6ef8cfa7962706fb4a8b56596c0e359d0372a",
+        "capabilityHash": "sha256:898d9393f0c1acbafe491b575141df1f3e737b5dc6c683f76b39308f5e23a5b9",
+        "gates": {"execute":false,"download":true,"credentialRead":true,"credentialWrite":false,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":23,"degraded":0,"unavailable":3,"unknown":0},
+      "decisionChanges": {"browser.auth":"unavailable:credential-write-gate-off"},
+      "carrierStatusChanges": {}
+    },
+    "gates.all-off": {
+      "input": {"shell":"official-supported","scope":"full","system":"standard","settings":"all-off"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":true,"surface":"desktop-bridge","reasonCode":"host-official-supported"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot","openReservedTab"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"],"persistentSession":true},
+        "childTabs": {"version":2,"modes":["native-opener"],"methods":["adopt","onClosed","onCreated","registerOwner"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:2969e507f3e3c50c22483b422432429fc05d5a0e851c7e6dc7274c9ade747bb9",
+        "settingsHash": "sha256:9cdb01604735721d82f92e57e1e2d74597359d2e6681da355e2f654baf9c2580",
+        "capabilityHash": "sha256:898d9393f0c1acbafe491b575141df1f3e737b5dc6c683f76b39308f5e23a5b9",
+        "gates": {"execute":false,"download":false,"credentialRead":false,"credentialWrite":false,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":22,"degraded":0,"unavailable":4,"unknown":0},
+      "decisionChanges": {"browser.download":"unavailable:download-gate-off","browser.auth":"unavailable:credential-read-gate-off"},
+      "carrierStatusChanges": {}
+    },
+    "gates.actions-unreadable": {
+      "input": {"shell":"official-supported","scope":"full","system":"standard","settings":"actions-unreadable"},
+      "host": {
+        "schema": "dsh.browser.compat/v1",
+        "kind": "official-supported",
+        "os": "linux",
+        "arch": "x64",
+        "version": "1.0.0",
+        "runtime": "electron",
+        "patch": {"allowed":true,"surface":"desktop-bridge","reasonCode":"host-official-supported"},
+        "evidence": [{"source":"desktop-shell","confidence":"verified","detail":"official-supported fixture shell","at":"2026-01-01T00:00:00.000Z"}]
+      },
+      "protocols": {
+        "browserBridge": {"version":1,"methods":["acquire","onOpenRequested","release"],"errorCodes":[]},
+        "sidebarCompanion": {"version":1,"methods":["nativeSlot","openReservedTab"]},
+        "nativeViews": {"version":1,"methods":["acquire","attach","command","onState","release"],"persistentSession":true},
+        "childTabs": {"version":2,"modes":["native-opener"],"methods":["adopt","onClosed","onCreated","registerOwner"]}
+      },
+      "policy": {
+        "schema": "dsh.browser.policy/v1",
+        "revision": "sha256:e89fb55b040f79a97a7dd782faac7158069acab43310fa29e05e1a9005c76675",
+        "settingsHash": "sha256:85dfe92183b2c179c4804d46ab14d68d073628365dc37af94eb52c21faf6d1da",
+        "capabilityHash": "sha256:898d9393f0c1acbafe491b575141df1f3e737b5dc6c683f76b39308f5e23a5b9",
+        "gates": {"execute":false,"download":false,"credentialRead":true,"credentialWrite":false,"agentPasswordFill":false,"remoteView":false,"history":true},
+        "browser": {"channel":"sidebar","headless":"auto","systemProfile":"plugin","quiet":false},
+        "createdAt": "2026-01-01T00:00:01.000Z"
+      },
+      "summary": {"available":22,"degraded":0,"unavailable":4,"unknown":0},
+      "decisionChanges": {"browser.download":"unavailable:download-gate-off","browser.auth":"unavailable:credential-write-gate-off"},
+      "carrierStatusChanges": {}
+    }
+  }
+}

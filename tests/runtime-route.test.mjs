@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import {
   handleRuntimeProvision,
   handleRuntimeStatus,
+  kickStatusRefresh,
   RUNTIME_PROVISION_ROUTE,
   RUNTIME_STATUS_ROUTE,
 } from '../lib/browser-electron/runtime-route.js'
@@ -35,7 +36,7 @@ function request(method, kind = 'panel') {
   const headers = kind === 'panel'
     ? { host: 'localhost:3000', 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'accept-language': 'zh-CN' }
     : { host: 'localhost:3000' }
-  return { method, headers }
+  return { method, headers, socket: { remoteAddress: '127.0.0.1' } }
 }
 
 /** A response that records what was written. */
@@ -94,6 +95,17 @@ test('starting the download from a script is refused, and starts nothing', async
   assert.equal(built.calls.provision, 0, 'the refusal must happen before anything is started')
 })
 
+test('a forwarded caller cannot start a machine-wide runtime download', async () => {
+  const res = response()
+  const built = deps()
+  const forwarded = request('POST', 'panel')
+  forwarded.headers['x-forwarded-for'] = '203.0.113.8'
+  await handleRuntimeProvision(forwarded, res, built.deps)
+  assert.equal(res.recorded.status, 403)
+  assert.equal(json(res).error, 'local-request-required')
+  assert.equal(built.calls.provision, 0)
+})
+
 test('the panel may start it, and gets the state it is now in', async () => {
   const res = response()
   const built = deps()
@@ -140,4 +152,19 @@ test('each route rejects the other verb', async () => {
 test('the paths are the ones the panel fetches', () => {
   assert.equal(RUNTIME_STATUS_ROUTE, '/dsh-builtin-browser/runtime-status')
   assert.equal(RUNTIME_PROVISION_ROUTE, '/dsh-builtin-browser/runtime-provision')
+})
+
+test('a slow carrier refresh never holds the readiness read', async () => {
+  // The extension carrier's refreshStatus() connects to the native relay — seconds when the
+  // relay is stale. The read answers with the last-known status instead of sitting in
+  // "Checking…"; the report flags the refresh as pending so the panel polls until it lands.
+  let gate
+  const carrier = { refreshStatus: () => new Promise(resolve => { gate = resolve }) }
+  const started = Date.now()
+  const pending = kickStatusRefresh(carrier)
+  assert.ok(Date.now() - started < 100, 'kickStatusRefresh returns immediately')
+  assert.ok(pending instanceof Promise, 'the caller can flag the refresh in the report')
+  assert.equal(kickStatusRefresh(undefined), undefined)
+  gate?.()
+  await pending
 })

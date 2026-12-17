@@ -1,4 +1,12 @@
-node_modules/
-package-lock.json
-.npm-cache/
-*.tgz
+
+# local probe/session artifacts
+*cookies*.txt
+p-live.json
+.dsh-sdk-types/
+
+# agent scratch files
+# agent run logs
+.tmp-*
+# generated build and dependency artifacts
+lib/
+node_modules

@@ -21,13 +21,16 @@
  * `$DSH_HOME/dsh-builtin-browser-bridge.json` so the plugin can find it without
  * any user configuration.
  */
-import { createServer } from 'node:net'
-import { randomBytes } from 'node:crypto'
-import { writeFileSync, mkdirSync, constants } from 'node:fs'
-import { open, mkdir, unlink, link, copyFile } from 'node:fs/promises'
+import { createServer, connect as netConnect } from 'node:net'
+import { randomBytes, createHash, timingSafeEqual } from 'node:crypto'
+import { writeFileSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, dirname, isAbsolute } from 'node:path'
-import { app, webContents } from 'electron'
+import { join, dirname, isAbsolute, resolve } from 'node:path'
+import { app, net, webContents } from 'electron'
+import { downloadWithElectronNetwork } from './download-electron-network.mjs'
+import { sidebarProxyConfig, parseSystemProxy, normalizeGuestUserAgent, shouldFallbackToSystemProxy, DEFAULT_SIDEBAR_PROXY_BYPASS } from './guest-proxy.mjs'
+import { nativeGuestRegistry } from './native-guests.mjs'
+import { createWebviewAutofill } from './webview-autofill.mjs'
 
 /**
  * The conversation's sidebar panel exists but the shell is not displaying that conversation, so no
@@ -40,23 +43,12 @@ import { app, webContents } from 'electron'
  */
 const PANEL_NOT_DISPLAYED = 'panel-not-displayed'
 const PANEL_INITIALIZING = 'panel-initializing'
+const RENDERING_RELEASE_TIMEOUT_MS = 2000
+const RENDERING_HOLD_MS = 30_000
 
 /**
- * Whether a string can name a conversation.
- *
- * This used to be `/^session-/` in six places, and that shape is not a fact about DSH: conversation
- * ids have shipped as `session-<uuid>`, as `aa_<hash>_sess_<rand>` and as a bare uuid, and the shell
- * decides which. What the bridge actually needs from the value is that it can be matched against the
- * panel markers the renderer publishes — and that match is the renderer's job, not the id's shape.
- * The prefix test therefore only ever turned real conversations away: `dsh_browser_open` answered
- * "this host supplied no conversation id" for a host that had supplied one, and the plugin fell back
- * to a window the human could not see.
- *
- * What remains is the line between "some string" and "nothing": the request layer substitutes
- * `anonymous` for an absent owner, and an empty value names no conversation at all. The ownership
- * guard is unchanged and still decides what a named conversation may drive.
- * @param {unknown} value - the candidate id.
- * @returns {boolean} whether it names a conversation.
+ * Whether a value can name a conversation. DSH NEXT also uses bare UUIDs and
+ * `aa_<hash>_sess_<random>` ids, so ownership is matched by the shell, never inferred from a prefix.
  */
 function namesConversation(value) {
   return typeof value === 'string' && value.trim() !== ''
@@ -87,8 +79,8 @@ function codedError(code, message) {
  * Measured on DSH Desktop 0.2.0-rc.2, launched from a shortcut (no DSH_HOME in
  * its environment).
  */
-function endpointFile() {
-  const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+function endpointFile(dshHome) {
+  const home = dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')
   return join(home, 'dsh-builtin-browser-bridge.json')
 }
 
@@ -108,7 +100,32 @@ const queues = new Map()
  * place where "who holds what" can be a single shared fact. Owners are per-process ids supplied
  * by the plugin; an entry is dropped when its guest disappears so a closed tab can be reused.
  */
-const claims = new Map()
+const handles = new Map()
+const MAX_RETIRED_IDS = 4096
+const retiredHandles = new Set()
+const retiredSessions = new Set()
+
+function addBounded(set, value, max = MAX_RETIRED_IDS) {
+  if (set.has(value)) return
+  if (set.size >= max) {
+    const oldest = set.values().next().value
+    if (oldest !== undefined) set.delete(oldest)
+  }
+  set.add(value)
+}
+
+function tokensEqual(candidate, expected) {
+  if (typeof candidate !== 'string' || typeof expected !== 'string') return false
+  const left = Buffer.from(candidate, 'utf8')
+  const right = Buffer.from(expected, 'utf8')
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+// Only pending URL opens participate. A passive guest lookup never cancels a navigation.
+const pendingSidebarOpens = new Map()
+// Cancels that arrived while the open's shell resolution was still in flight (the probe is
+// async, so a cancel can reach cancelSidebar before the open registers): key -> transactionId.
+const cancelledSidebarOpens = new Map()
+const activeRequests = new Set()
 
 /**
  * When this module was loaded, and the protocol generation it speaks.
@@ -119,7 +136,20 @@ const claims = new Map()
  * acceptance script compares this against the file's mtime and says so before testing anything.
  */
 const LOADED_AT = new Date().toISOString()
-const PROTOCOL = 3
+const PROTOCOL = 5
+let sidebarCompanionMethods
+
+async function refreshSidebarCompanionMethods() {
+  try {
+    const shell = await resolveShell()
+    if (shell === undefined || shell.isDestroyed()) return
+    const methods = await shell.executeJavaScript(`(() => {
+      const methods = globalThis.__dshBuiltinBrowser?.companionMethods
+      return Array.isArray(methods) ? methods.filter(name => typeof name === 'string') : null
+    })()`)
+    if (Array.isArray(methods)) sidebarCompanionMethods = [...new Set(methods.filter(name => typeof name === 'string'))].sort()
+  } catch { /* best-effort host capability advertisement */ }
+}
 
 /**
  * The DOM root of THIS conversation's sidebar, as JavaScript to embed in a page script.
@@ -223,82 +253,64 @@ async function evaluateInPanel(shellId, sessionId, method, params) {
   return { result: { value: text } }
 }
 
-/** Forget claims whose guest no longer exists, so a closed tab's id is not held forever. */
-function pruneClaims() {
-  const live = new Set(webContents.getAllWebContents().filter(c => c.getType() === 'webview').map(c => c.id))
-  for (const id of [...claims.keys()]) if (!live.has(id)) claims.delete(id)
-}
 
-/** The single ownership gate for every op that drives a guest: the ledger is the only proof. */
-async function assertGuestOwner(id, owner) {
-  pruneClaims()
-  if (claims.get(id) === owner) return
-  // A bridge restart, or a host that cached a guest id before the ledger existed, can leave a
-  // legitimate guest unclaimed. Ask the renderer once on this cold path and re-register it.
-  const shell = webContents.getAllWebContents().find(contents => contents.getType() === 'window')
-  if (shell !== undefined && namesConversation(owner)) {
-    // A bridge restart, or a host that cached a guest id before the ledger existed, can leave a
-    // legitimate guest unclaimed — so the renderer is asked, and what it proves is recorded.
-    //
-    // It is asked twice: once for the conversation the caller named, and once for the panel the
-    // shell is displaying. The second question exists because a host that supplies no agent
-    // context names a shared key, and without it the page this bridge placed a moment ago can
-    // never be proved, so every later call throws. It grants nothing by itself: a guest only
-    // answers for the conversation whose own panel subtree holds it, and a second answer is only
-    // sought when the shell displays exactly one panel, so there is no other conversation's page
-    // to be confused with.
-    //
-    // Every answer along the way is a REFUSAL rather than a reason to stop asking: an older client
-    // half has no identity API (and proves nothing, which is the safe answer), and a renderer that
-    // has one but will not answer is a fault the operator can fix. Both end in the same throw.
-    // The same reader as `list` decides what "an answer" is, so a guest proved here is a guest the
-    // caller would also have been shown.
-    const named = await panelGuestIdsWhenKnown(shell, owner)
-    if (named.includes(id)) { claims.set(id, owner); return }
-    for (const candidate of await displayedPanelOwners(shell)) {
-      const shown = await panelGuestIdsWhenKnown(shell, candidate)
-      if (shown?.includes(id) !== true) continue
-      claims.set(id, owner)
-      return
-    }
-  }
-  throw new Error(`guest ${id} is not held by this conversation`)
+/**
+ * The webContents rendering the DSH shell. Desktop's shell is its BrowserWindow; a host whose shell is
+ * a view (DSH Tauri's electron-rs) names it through `api.shellContents`.
+ */
+function namedShellContents() {
+  const named = globalThis[ACTIVE]?.api?.shellContents
+  const shell = typeof named === 'function' ? named() : undefined
+  return shell !== undefined && shell !== null && !shell.isDestroyed() ? shell : undefined
 }
 
 /**
- * The conversations the shell is currently displaying a panel for.
- *
- * Empty with more than one on screen: the answer is used as evidence that a guest belongs to the
- * caller, and with two panels visible there is no way to tell whose page it is — guessing is the
- * cross-conversation bleed the ledger exists to prevent. The renderer publishes the owners; the
- * bridge never derives them from an id's shape.
- * @param {import('electron').WebContents} shell - the shell window.
- * @returns {Promise<string[]>} at most one owner, or none.
+ * Probe order for a 'window' webContents. The app shell loads from an app scheme (dsh-app:, a
+ * packaged file, or localhost in dev); sidebar pages are ordinary http(s) guests, and a guest
+ * page could answer the capability probe with its own spoofed api — so guests are asked last,
+ * and only ever win when nothing that could be the app shell carries a live panel service.
  */
-async function displayedPanelOwners(shell) {
-  try {
-    const value = await shell.executeJavaScript(`(() => {
-      const owners = new Set();
-      for (const root of Array.from(document.querySelectorAll('[data-sidebar-right-session]'))) {
-        const owner = root.getAttribute('data-sidebar-right-session');
-        if (typeof owner === 'string' && owner !== '') owners.add(owner);
-      }
-      return JSON.stringify(Array.from(owners));
-    })()`, true)
-    const owners = JSON.parse(value)
-    return Array.isArray(owners) && owners.length === 1 && namesConversation(owners[0]) ? [owners[0]] : []
-  } catch {
-    // No answer is the safe answer: without evidence the caller is refused, never granted.
-    return []
+function shellLikeness(contents) {
+  const url = contents.getURL()
+  if (!/^https?:\/\//i.test(url)) return 0
+  if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?:[:/]|$)/i.test(url)) return 1
+  return 2
+}
+
+/**
+ * The shell is the window that hosts the panel service, not the first 'window' in the list: on
+ * desktop, sidebar pages load in their own 'window' BrowserWindow and can sort ahead of the app
+ * shell in getAllWebContents(), so first-match selection evaluates the service probe in a guest
+ * page window (issue #148). Probe each window for a live protocol-5 panel service, most
+ * shell-like first; when none answers, keep the previous first-window choice so the probe
+ * still names the real failure.
+ */
+async function resolveShell() {
+  const named = namedShellContents()
+  if (named !== undefined) return named
+  const windows = webContents.getAllWebContents().filter(contents => contents.getType() === 'window' && !contents.isDestroyed())
+    .sort((a, b) => shellLikeness(a) - shellLikeness(b))
+  if (windows.length < 2) return windows[0]
+  for (const candidate of windows) {
+    let hosts
+    try {
+      hosts = await candidate.executeJavaScript(`(() => { const api = globalThis.__dshBuiltinBrowser; return !!(api && api.panelProtocol >= 6 && typeof api.initializePanel === 'function') })()`)
+    } catch { continue }
+    if (hosts === true) return candidate
   }
+  return windows[0]
 }
 
 function guestById(id) {
+  if (typeof id === 'string') return nativeGuests.get(id)
   for (const contents of webContents.getAllWebContents()) {
     if (contents.id === id) return contents
   }
   return undefined
 }
+
+const nativeCapability = () => globalThis[ACTIVE]?.api?.browserGuests?.protocolVersion === 1 ? globalThis[ACTIVE].api.browserGuests : undefined
+const nativeGuests = nativeGuestRegistry(nativeCapability)
 
 /** Describe one candidate guest. */
 function describe(contents) {
@@ -320,36 +332,79 @@ function describe(contents) {
  * Attaching is per-webContents and idempotent; a destroyed guest drops the
  * attachment so a later guest with a recycled id is not mistaken for this one.
  */
-async function sendCdp(id, method, params) {
+const CDP_COMMAND_TIMEOUT_MS = 15_000
+/** The operation deadline belongs to the caller; the bridge only adds time for its own error reply. */
+const CDP_COMMAND_REPLY_GRACE_MS = 1_000
+
+async function dispatchCdp(guest, method, params, sessionId) {
+  // Chromium's CDP keyboard handler can redirect a webview command to the embedder's
+  // focused guest. Send text and keys to this exact guest instead, preserving OS focus.
+  if (guest.getType() === 'webview') {
+    if (method === 'Input.insertText') {
+      if (typeof params?.text !== 'string') throw new Error('Input.insertText requires text')
+      await guest.insertText(params.text)
+      return {}
+    }
+    if (method === 'Input.dispatchKeyEvent') {
+      const event = nativeKeyEvent(params)
+      guest.sendInputEvent(event)
+      if (params.type === 'keyDown' && typeof params.text === 'string' && params.text !== '') {
+        guest.sendInputEvent({ ...event, type: 'char', keyCode: params.text })
+      }
+      return {}
+    }
+  }
+  if (!guest.debugger.isAttached()) guest.debugger.attach('1.3')
+  return await guest.debugger.sendCommand(method, params ?? {}, sessionId)
+}
+
+async function answerCdp(id, method, running, deadline) {
+  let timer
+  const timeoutMs = Number.isFinite(deadline)
+    ? Math.max(1, deadline - Date.now() + CDP_COMMAND_REPLY_GRACE_MS)
+    : CDP_COMMAND_TIMEOUT_MS
+  try {
+    return await Promise.race([
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(codedError('BROWSER_CDP_TIMEOUT', `cdp command ${method} on guest ${id} did not answer within ${timeoutMs}ms; the page takes commands again once it finishes, or close and reopen it`))
+        }, timeoutMs)
+        timer.unref?.()
+      }),
+      running,
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function sendCdp(id, method, params, checkCurrent, deadline, sessionId) {
   const guest = guestById(id)
   if (guest === undefined || guest.isDestroyed()) throw new Error(`guest ${id} is not available`)
-  const previous = queues.get(id) ?? Promise.resolve()
-  const next = previous.then(async () => {
+  // Runtime.terminateExecution is the recovery control plane, not another page operation.
+  // Queueing it behind the execution it is meant to interrupt makes recovery impossible.
+  if (method === 'Runtime.terminateExecution') {
+    checkCurrent?.()
+    return await answerCdp(id, method, dispatchCdp(guest, method, params, sessionId), deadline)
+  }
+  let effect
+  const execute = async () => {
+    checkCurrent?.()
     const current = guestById(id)
-    if (current === undefined || current.isDestroyed()) throw new Error(`guest ${id} is not available`)
-    // Chromium's CDP keyboard handler can redirect a webview command to the embedder's
-    // focused guest. Send text and keys to this exact guest instead, preserving OS focus.
-    if (current.getType() === 'webview') {
-      if (method === 'Input.insertText') {
-        if (typeof params?.text !== 'string') throw new Error('Input.insertText requires text')
-        await current.insertText(params.text)
-        return {}
-      }
-      if (method === 'Input.dispatchKeyEvent') {
-        const event = nativeKeyEvent(params)
-        current.sendInputEvent(event)
-        if (params.type === 'keyDown' && typeof params.text === 'string' && params.text !== '') {
-          current.sendInputEvent({ ...event, type: 'char', keyCode: params.text })
-        }
-        return {}
-      }
+    if (current !== guest || current.isDestroyed()) throw new Error(`guest ${id} is not available`)
+    if (Number.isFinite(deadline) && Date.now() >= deadline) {
+      throw codedError('BROWSER_CDP_TIMEOUT', `cdp command ${method} on guest ${id} expired while queued and was not dispatched`)
     }
-    if (!current.debugger.isAttached()) current.debugger.attach('1.3')
-    return await current.debugger.sendCommand(method, params ?? {})
-  })
-  // Keep the chain alive on failure so one bad command does not wedge the guest.
-  queues.set(id, next.catch(() => undefined))
-  return await next
+    const running = dispatchCdp(current, method, params, sessionId)
+    effect = running.catch(() => undefined)
+    return await answerCdp(id, method, running, deadline)
+  }
+  const previous = queues.get(id) ?? Promise.resolve()
+  const guarded = previous.then(execute)
+  // A caller-visible timeout does not mean Chromium stopped applying the command. Keep later
+  // operations behind the underlying effect so recovery, not wall time, decides page order.
+  queues.set(id, guarded.catch(() => effect))
+  return await guarded
 }
 
 /** Convert CDP key data for Electron's per-webContents input channel. */
@@ -369,7 +424,7 @@ function nativeKeyEvent(params) {
   return { type: type === 'rawKeyDown' ? 'keyDown' : type, keyCode: type === 'char' ? key : aliases[key] ?? key, modifiers }
 }
 
-/** Download with this guest's authenticated session, streaming directly into an exclusive file. */
+/** Download with this guest's authenticated browser-network session, streaming directly into an exclusive file. */
 async function downloadGuest(guest, url, savePath) {
   let scheme
   try { scheme = new URL(String(url)).protocol } catch { scheme = undefined }
@@ -379,46 +434,11 @@ async function downloadGuest(guest, url, savePath) {
   if (typeof savePath !== 'string' || !isAbsolute(savePath)) throw new Error('download requires an absolute savePath')
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 55_000)
-  let file
-  let reader
-  let temporary
   const limit = 256 * 1024 * 1024
   try {
-    const response = await guest.session.fetch(url, { credentials: 'include', signal: controller.signal })
-    if (!response.ok) throw new Error('download HTTP ' + response.status)
-    if (Number(response.headers.get('content-length') ?? 0) > limit) throw new Error('download too large (limit ' + limit + ' bytes)')
-    await mkdir(dirname(savePath), { recursive: true })
-    temporary = join(dirname(savePath), '.dsh-download-' + randomBytes(16).toString('hex') + '.part')
-    file = await open(temporary, 'wx', 0o600)
-    reader = response.body?.getReader()
-    let total = 0
-    if (reader !== undefined) {
-      for (;;) {
-        const chunk = await reader.read()
-        if (chunk.done) break
-        total += chunk.value.byteLength
-        if (total > limit) throw new Error('download too large (limit ' + limit + ' bytes)')
-        for (let offset = 0; offset < chunk.value.byteLength;) {
-          const { bytesWritten } = await file.write(chunk.value, offset, chunk.value.byteLength - offset)
-          if (bytesWritten === 0) throw new Error('download file write made no progress')
-          offset += bytesWritten
-        }
-      }
-    }
-    await file.close()
-    file = undefined
-    controller.signal.throwIfAborted()
-    try {
-      await link(temporary, savePath)
-    } catch (error) {
-      if (!['ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'EXDEV', 'ENOSYS'].includes(error?.code)) throw error
-      await copyFile(temporary, savePath, constants.COPYFILE_EXCL)
-    }
+    return await downloadWithElectronNetwork(net, guest.session, url, savePath, { maxBytes: limit, signal: controller.signal })
   } finally {
     controller.abort()
-    await file?.close().catch(() => {})
-    await reader?.cancel().catch(() => {})
-    if (temporary !== undefined) await unlink(temporary).catch(() => {})
     clearTimeout(timer)
   }
 }
@@ -437,80 +457,100 @@ async function downloadGuest(guest, url, savePath) {
  *
  * @param shellId - the shell window's webContents id.
  * @param sessionId - the conversation that asked (the request's `owner`).
- * @param url - address to load when a panel has to be opened; `null` to only READ.
+ * @param url - address to load when a panel has to be opened.
  * @returns the renderer's verdict, normalized so a malformed answer is a named failure.
  */
-async function evaluatePanelService(shellId, sessionId, url, tabId, viewId, guestId) {
-  // `null` means read-only. This distinction is not cosmetic: `openPanel` CREATES a tab when the
-  // conversation has none, so polling with it turned a 20-second wait into one empty tab every
-  // 250ms — the "it opens a pile of blank pages at once" report. A wait must never be a write.
-  const reading = url === null
+async function evaluatePanelService(shellId, sessionId, url, viewId, guestId, deadline = Date.now() + 30_000, transactionId, hooks, createOnly = false) {
   const target = JSON.stringify({
-    ...typeof viewId === 'string' && viewId !== '' ? { viewId } : {},
-    ...Number.isSafeInteger(guestId) && guestId > 0 ? { guestId } : {},
+    viewId, deadline, transactionId,
+    ...createOnly === true ? { createOnly: true } : {},
+    ...(Number.isSafeInteger(guestId) && guestId > 0) || typeof guestId === 'string' ? { guestId } : {},
   })
-  const call = reading
-    // `panelGuest` reports state, not success, so the read form supplies the verdict itself: a
-    // conversation with no panel yet is a legitimate answer to "what do you have", not a failure.
-    ? `JSON.stringify({ ok: true, ...api.panelGuest(${JSON.stringify(String(sessionId))}, ${JSON.stringify(tabId ?? null)}, ${target}) })`
-    : `JSON.stringify(api.openPanel(${JSON.stringify(String(sessionId))}, ${JSON.stringify(String(url ?? ''))}, ${target}))`
-  const expression = `(() => {
+  const expression = `(async () => {
     const api = globalThis.__dshBuiltinBrowser;
-    if (api === undefined || api === null || typeof api.openPanel !== 'function') {
-      return JSON.stringify({ ok: false, reason: 'the plugin client half is not loaded in this window' });
-    }
-    if (${typeof viewId === 'string' && viewId !== ''} && Number(api.panelProtocol || 0) < 3) {
-      return JSON.stringify({ ok: false, reason: 'the browser plugin client needs to reload for separate sidebar tabs; reopen DSH Desktop and retry' });
+    if (!api || api.panelProtocol < 6 || typeof api.initializePanel !== 'function') {
+      return JSON.stringify({ ok: false, code: 'panel-initialization-failed', reason: 'reload the browser plugin client for transactional sidebar initialization' });
     }
     try {
-      return ${call};
+      const answer = await api.initializePanel(${JSON.stringify(String(sessionId))}, ${JSON.stringify(String(url ?? ''))}, ${target});
+      answer.backgroundRendering = typeof api.isBackgroundRendering === 'function'
+        && api.isBackgroundRendering(${JSON.stringify(String(sessionId))}) === true;
+      return JSON.stringify(answer);
     } catch (error) {
-      return JSON.stringify({ ok: false, reason: String((error && error.message) || error) });
+      return JSON.stringify({ ok: false, code: error?.code, reason: String(error?.message ?? error) });
     }
   })()`
   // `executeJavaScript`, NOT the debugger/CDP path.
   //
   // Measured on the running shell: the debugger attachment to the shell WINDOW is unreliable — its
   // commands hang, repeatedly and for minutes, while the same channel to a guest page answers at
-  // once. Nothing here needs the protocol: it is one synchronous call on a global the plugin itself
+  // once. Nothing here needs the protocol: it is one transaction on a global the plugin itself
   // published. `executeJavaScript` reaches the page's main world directly, with no attachment to go
   // stale and no reply to be lost. The guest path keeps CDP, because driving a PAGE genuinely needs
   // it (`Runtime.evaluate`, `Page.*`, `Input.*`).
-  const shell = guestById(shellId)
-  if (shell === undefined || shell.isDestroyed()) {
-    return { ok: false, reason: 'the shell window is gone', panel: false, guestId: null, url: '' }
-  }
-  let value
-  try {
-    value = await shell.executeJavaScript(expression, true)
-  } catch (error) {
-    return {
-      ok: false,
-      reason: 'the shell refused the panel request: ' + String((error && error.message) || error),
-      panel: false,
-      guestId: null,
-      url: '',
+  // The renderer API is published by the plugin's client bundle, which the shell loads during
+  // startup — a tool call fired before it mounts (~8-10s after launch measured on signed alpha3)
+  // used to fail instantly. While the refusal means "the API is not there yet", wait it out until
+  // the request's deadline instead of failing; any other refusal still answers at once.
+  const apiAbsent = parsed => parsed !== null && typeof parsed === 'object'
+    && parsed.ok !== true && parsed.code === 'panel-initialization-failed'
+    && /reload the browser plugin client/.test(String(parsed.reason ?? ''))
+  for (;;) {
+    const shell = guestById(shellId)
+    if (shell === undefined || shell.isDestroyed()) {
+      return { ok: false, reason: 'the shell window is gone', panel: false, guestId: null, url: '' }
     }
-  }
-  if (typeof value !== 'string' || value === '') {
-    return { ok: false, reason: 'the shell did not answer the panel request', panel: false, guestId: null, url: '' }
-  }
-  try {
-    const parsed = JSON.parse(value)
+    let value
+    try {
+      value = await shell.executeJavaScript(expression, true)
+    } catch (error) {
+      return {
+        ok: false,
+        reason: 'the shell refused the panel request: ' + String((error && error.message) || error),
+        panel: false,
+        guestId: null,
+        url: '',
+      }
+    }
+    if (typeof value !== 'string' || value === '') {
+      return { ok: false, reason: 'the shell did not answer the panel request', panel: false, guestId: null, url: '' }
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(value)
+    } catch (error) {
+      return { ok: false, reason: 'the shell answered a shape this bridge does not understand', panel: false, guestId: null, url: '' }
+    }
+    if (apiAbsent(parsed) && Date.now() < deadline) {
+      // A cancellation that lands during the wait must stop the retry: the transaction has not
+      // started, so the renderer's cancelPanelInitialization has nothing to cancel yet.
+      hooks?.checkCurrent?.()
+      // The hold acquired before the wait saw no API and holds nothing; re-acquire it now that
+      // the API may be up, or a background conversation's panel init is refused as unheld.
+      await hooks?.ensureHold?.()
+      await new Promise(resolve => setTimeout(resolve, 300))
+      continue
+    }
     return {
       ok: parsed?.ok === true,
+      ...typeof parsed?.code === 'string' ? { code: parsed.code } : {},
+      rendererNavigation: parsed?.rendererNavigation === true,
       reason: parsed?.reason === undefined ? undefined : String(parsed.reason),
       panel: parsed?.panel === true,
       created: parsed?.created === true,
+      navigating: parsed?.navigating === true,
+      backgroundRendering: parsed?.backgroundRendering === true,
       ...typeof parsed?.displayed === 'boolean' ? { displayed: parsed.displayed } : {},
-      guestId: typeof parsed?.guestId === 'number' && Number.isFinite(parsed.guestId) ? parsed.guestId : null,
+      guestId: (typeof parsed?.guestId === 'number' && Number.isFinite(parsed.guestId)) || typeof parsed?.guestId === 'string' ? parsed.guestId : null,
       ...typeof parsed?.tabId === 'string' ? { tabId: parsed.tabId } : {},
       url: typeof parsed?.url === 'string' ? parsed.url : '',
       // A refusal carries what the renderer found, so the reason is actionable rather than a guess.
       found: parsed?.found === undefined ? undefined : parsed.found,
+      ...parsed?.initialization !== null && typeof parsed?.initialization === 'object'
+        ? { initialization: parsed.initialization } : {},
+      ...parsed?.nativeState !== null && typeof parsed?.nativeState === 'object'
+        ? { nativeState: parsed.nativeState } : {},
     }
-  } catch (error) {
-    return { ok: false, reason: 'the shell answered a shape this bridge does not understand', panel: false, guestId: null, url: '' }
   }
 }
 
@@ -526,6 +566,23 @@ function guestShows(id, url) {
   } catch (error) {
     return false
   }
+}
+
+// A new native sidebar tab starts its own loadURL before it exposes a guest. Confirm the
+// committed main frame (including HTTP redirects) without interrupting that load with CDP.
+async function committedSidebarNavigation(id, url) {
+  const history = await sendCdp(id, 'Page.getNavigationHistory', {})
+  const entry = history.entries?.[history.currentIndex]
+  if (!entry) return undefined
+  const wanted = new URL(url).href
+  if (entry.userTypedURL !== wanted && entry.url !== wanted) return undefined
+  const { frameTree } = await sendCdp(id, 'Page.getFrameTree', {})
+  const frame = frameTree?.frame
+  if (!frame || typeof frame.id !== 'string' || frame.id === '' || typeof frame.loaderId !== 'string' || frame.loaderId === '') return undefined
+  if (frame.unreachableUrl) throw codedError('panel-navigation-failed', 'the sidebar could not load ' + frame.unreachableUrl)
+  // The main frame and history must acknowledge the same committed document.
+  if (frame.url + (frame.urlFragment ?? '') !== entry.url) return undefined
+  return { frameId: frame.id, loaderId: frame.loaderId }
 }
 
 /**
@@ -550,6 +607,7 @@ function guestShows(id, url) {
  * @returns 'webview' | 'iframe' | 'none' (no panel yet) | 'unknown' (could not be read).
  */
 async function sidebarFrameKind(shellId) {
+  if (nativeCapability() !== undefined) return 'native'
   if (typeof shellId !== 'number') return 'unknown'
   try {
     // `executeJavaScript`, not the debugger: the same measured reason as every other shell-side
@@ -569,88 +627,10 @@ async function sidebarFrameKind(shellId) {
   }
 }
 
-/**
- * Everything the `list` op asks the shell, in one script.
- *
- * One round trip rather than two, and one failure mode rather than two: a shell page that cannot run
- * scripts answers `undefined`, and the report falls back to the ledger plus the debugger probe
- * instead of failing outright. The panel-root DOM is read in the same pass, so "which panel is on
- * screen" and "which kind of frame it is" cannot disagree with each other.
- * @param {import('electron').WebContents} shell - the shell window.
- * @param {string} owner - the conversation to ask about.
- * @returns {Promise<{guests: number[], frame: string} | undefined>} the facts, or undefined when unaskable.
- */
-async function askPanelFacts(shell, owner) {
-  try {
-    const value = await shell.executeJavaScript(`(() => {
-      const roots = Array.from(document.querySelectorAll('[data-sidebar-right-session]'));
-      const shown = new Set(roots.map(root => root.getAttribute('data-sidebar-right-session')).filter(name => typeof name === 'string' && name !== ''));
-      const el = document.querySelector('[data-sidebar-browser-frame]');
-      const frame = el === null || el === undefined ? 'none' : (el.getAttribute('data-sidebar-browser-frame') || 'unknown');
-      const owners = new Set();
-      for (const root of roots) {
-        const name = root.getAttribute('data-sidebar-right-session');
-        if (typeof name === 'string' && name !== '') owners.add(name);
-      }
-      return JSON.stringify({ shown: Array.from(shown), owners: Array.from(owners), frame });
-    })()`, true)
-    const facts = JSON.parse(typeof value === 'string' ? value : '')
-    if (!Array.isArray(facts.shown) || !Array.isArray(facts.owners) || typeof facts.frame !== 'string') return undefined
-    // The identity question, asked only once the page has proved it can answer one.
-    const guests = owner === undefined || owner === '' || !facts.shown.includes(owner)
-      ? []
-      : await panelGuestIds(shell, owner)
-    return { guests, frame: facts.frame }
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * The `list` report's reading of a conversation's guests.
- *
- * Two failures have to read differently, and for a long time they did not. "The renderer has no
- * identity API" is an installation state: the client half was not reloaded, nothing can be proved,
- * and calling this conversation's sidebar empty is the honest report. "The renderer has the API and
- * would not answer" is a fault the operator can fix, so it is thrown, exactly as before.
- * @param {import('electron').WebContents} shell - the shell window.
- * @param {string} owner - the conversation to ask about.
- * @returns {Promise<number[]>} the guests, or an empty list when this renderer cannot be asked.
- */
-async function panelGuestIdsWhenKnown(shell, owner) {
-  try {
-    return await panelGuestIds(shell, owner)
-  } catch (error) {
-    const text = String(error?.message ?? error)
-    if (/identity API is unavailable|invalid sidebar page identity reply/.test(text)) return []
-    throw error
-  }
-}
-
-/**
- * {@link panelGuestIdsWhenKnown}, with "the renderer could not be asked at all" folded into "nothing
- * could be proved" — for the `list` report only.
- *
- * Measured on a DSH NEXT 2.0.24 shell: `executeJavaScript` on the shell window answers
- * "Script failed to execute" for scripts that are plainly fine, so the strict reader's refusal was
- * exactly what made EVERY `list` call fail. The caller still gets its own pages (the ownership
- * ledger is what decides that); it only loses the in-panel verification, which is the honest answer
- * when the renderer will not answer.
- * @param {import('electron').WebContents} shell - the shell window.
- * @param {string} owner - the conversation to ask about.
- * @returns {Promise<number[] | undefined>} the ids, or undefined when the ask itself failed.
- */
-async function askPanelGuestIdsWhenKnown(shell, owner) {
-  try {
-    return await panelGuestIdsWhenKnown(shell, owner)
-  } catch {
-    return undefined
-  }
-}
-
 /** Read the exact guest set from the named conversation's renderer, never from free globals. */
 async function panelGuestIds(shell, owner) {
   if (!namesConversation(owner)) return []
+  if (nativeCapability() !== undefined) return nativeGuests.ids(owner)
   const value = await shell.executeJavaScript(`(() => {
     const api = globalThis.__dshBuiltinBrowser;
     if (!api || typeof api.panelGuests !== 'function') {
@@ -666,56 +646,268 @@ async function panelGuestIds(shell, owner) {
   return ids
 }
 
+/**
+ * List only this session's already-bound guests when a NEXT shell refuses executeJavaScript.
+ * The canonical handle ledger remains the authority, so degradation never exposes another session's pages.
+ */
+async function panelGuestIdsForList(shell, scope) {
+  try {
+    return await panelGuestIds(shell, scope.owner)
+  } catch {
+    const ids = []
+    for (const entry of handles.values()) {
+      if (entry.owner !== scope.owner || entry.session !== scope.session) continue
+      const guest = guestById(entry.guest.id)
+      if (guest !== undefined && !guest.isDestroyed() && ['webview', 'native'].includes(guest.getType())) ids.push(guest.id)
+    }
+    return [...new Set(ids)]
+  }
+}
+
 /** Handle one JSON request line; every answer is a JSON line too. */
-async function handle(request) {  const op = String(request?.op ?? '')
-  // Who is asking. Declared once, for every op, because the first attempt at this put `owner` in
-  // the allocation path only and the reuse path — which every later call takes — stayed blind,
-  // so one session was handed another's page and counted another's tabs as its own.
-  const owner = typeof request?.owner === 'string' && request.owner !== '' ? request.owner : 'anonymous'
+async function handle(request, signal) {
+  signal?.throwIfAborted()
+  if (['owner', 'id', 'viewId', 'logicalViewId'].some(key => Object.hasOwn(request, key))) {
+    throw codedError('BROWSER_HANDLE_REQUIRED', 'the bridge requires canonical handles, not local ids')
+  }
+  const owner = ['ensureSidebar', 'cdp', 'download'].includes(request?.op) ? wireHandle(request.handle, 'tab').owner : undefined
+  const controller = new AbortController()
+  const checkCurrent = () => controller.signal.throwIfAborted()
+  if (request?.op === 'ensureSidebar') request = { ...request,
+    transactionId: request.transactionId ?? randomBytes(16).toString('hex'),
+    deadline: Number.isFinite(request.deadline) ? request.deadline : Date.now() + 30_000,
+  }
+  checkCurrent()
+  const shell = namesConversation(owner)
+    ? await resolveShell() : undefined
+  const token = randomBytes(16).toString('hex')
+  const holdDeadline = Number.isFinite(request.deadline) ? request.deadline : Date.now() + RENDERING_HOLD_MS
+  let held
+  let releasePromise
+  const release = () => {
+    if (held === false) return Promise.resolve()
+    const run = async () => {
+      let timer
+      try {
+        await Promise.race([
+          shell.executeJavaScript(`globalThis.__dshBuiltinBrowser?.releaseRendering?.(${JSON.stringify(token)})`, true),
+          new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, Math.min(RENDERING_RELEASE_TIMEOUT_MS, holdDeadline - Date.now()))) }),
+        ])
+      } catch (error) { console.error('[dsh-browser-bridge] rendering hold release failed:', error) }
+      finally { clearTimeout(timer) }
+    }
+    return held === undefined ? run() : releasePromise ??= run()
+  }
+  let rejectAborted
+  const aborted = new Promise((_resolve, reject) => { rejectAborted = reject })
+  const onAbort = () => {
+    rejectAborted(controller.signal.reason)
+    if (shell !== undefined) {
+      void release()
+      if (request.op === 'ensureSidebar') {
+        void shell.executeJavaScript(`globalThis.__dshBuiltinBrowser?.cancelPanelInitialization?.(${JSON.stringify(owner)}, ${JSON.stringify(request.handle)}, ${JSON.stringify(request.transactionId)})`)
+          .catch(error => console.error('[dsh-browser-bridge] initialization cancellation failed:', error))
+      }
+    }
+  }
+  const forwardAbort = () => controller.abort(signal.reason)
+  controller.signal.addEventListener('abort', onAbort, { once: true })
+  signal?.addEventListener('abort', forwardAbort, { once: true })
+  activeRequests.add(controller)
+  const timer = request?.op === 'ensureSidebar' ? setTimeout(() => controller.abort(
+    codedError('BROWSER_DOCUMENT_TIMEOUT', 'sidebar initialization deadline expired')), Math.max(0, request.deadline - Date.now())) : undefined
+  const run = async () => {
+    try {
+      checkCurrent()
+      const tryHold = async () => {
+        held = await shell.executeJavaScript(`(async () => {
+          const api = globalThis.__dshBuiltinBrowser;
+          if (typeof api?.holdRendering !== 'function') return false;
+          return api.holdRendering(${JSON.stringify(owner)}, ${JSON.stringify(token)}, ${holdDeadline});
+        })()`, true) === true
+      }
+      if (shell !== undefined) await tryHold()
+      checkCurrent()
+      // The wait inside evaluatePanelService must re-acquire the hold once the API mounts
+      // (the first attempt saw nothing to hold with) and must stop on cancellation.
+      const hooks = { checkCurrent, ensureHold: async () => { if (held === false && shell !== undefined) await tryHold() } }
+      return await handleRequest(request, checkCurrent, controller, hooks)
+    } finally {
+      if (shell !== undefined) await release()
+    }
+  }
+  try {
+    return await Promise.race([run(), aborted])
+  } finally {
+    clearTimeout(timer)
+    activeRequests.delete(controller)
+    signal?.removeEventListener('abort', forwardAbort)
+    controller.signal.removeEventListener('abort', onAbort)
+    if (shell !== undefined) await release()
+  }
+}
+
+async function handleRequest(request, checkCancelled, controller, hooks) {
+  const op = String(request?.op ?? '')
+  if (op !== 'ensureSidebar' && op !== 'cancelSidebar') return dispatch(request, checkCancelled)
+  const scope = wireHandle(request.handle, 'tab')
+  const key = request.handle
+  if (op === 'cancelSidebar') {
+    const pending = pendingSidebarOpens.get(key)
+    if (typeof request.transactionId !== 'string' || pending?.transactionId !== request.transactionId) {
+      if (typeof request.transactionId === 'string') {
+        cancelledSidebarOpens.set(key, request.transactionId)
+        if (cancelledSidebarOpens.size > 1024) cancelledSidebarOpens.delete(cancelledSidebarOpens.keys().next().value)
+      }
+      return { ok: true, cancelled: false }
+    }
+    pending.cancelled = true
+    pending.abort()
+    const shell = await resolveShell()
+    if (shell) await shell.executeJavaScript(`globalThis.__dshBuiltinBrowser?.cancelPanelInitialization?.(${JSON.stringify(scope.owner)}, ${JSON.stringify(key)}, ${JSON.stringify(request.transactionId)})`)
+    return { ok: true, cancelled: true }
+  }
+  const token = { transactionId: request.transactionId, cancelled: false,
+    abort: () => controller.abort(codedError('BROWSER_NAVIGATION_CANCELLED', 'sidebar initialization was cancelled')) }
+  pendingSidebarOpens.set(key, token)
+  if (cancelledSidebarOpens.get(key) === token.transactionId) {
+    cancelledSidebarOpens.delete(key)
+    pendingSidebarOpens.delete(key)
+    throw codedError('BROWSER_NAVIGATION_CANCELLED', 'sidebar initialization was cancelled')
+  }
+  const checkCurrent = () => {
+    checkCancelled?.()
+    if (token.cancelled) throw codedError('BROWSER_NAVIGATION_CANCELLED', 'sidebar initialization was cancelled')
+    if (pendingSidebarOpens.get(key) !== token) throw codedError('panel-navigation-superseded', 'a newer navigation was requested for this sidebar view')
+  }
+  try { return await dispatch(request, checkCurrent, hooks) }
+  finally { if (pendingSidebarOpens.get(key) === token) pendingSidebarOpens.delete(key) }
+}
+
+function wireHandle(wire, kind) {
+  const prefix = kind === 'tab' ? 'dsh-tab:v1:' : 'dsh-session:v1:'
+  let values
+  try {
+    if (typeof wire !== 'string' || !wire.startsWith(prefix)) throw new Error()
+    values = JSON.parse(decodeURIComponent(wire.slice(prefix.length)))
+    if (!Array.isArray(values) || values.length !== (kind === 'tab' ? 3 : 2)
+      || values.some(value => typeof value !== 'string' || value === '')) throw new Error()
+    if (prefix + encodeURIComponent(JSON.stringify(values)) !== wire) throw new Error()
+  } catch { throw codedError('BROWSER_HANDLE_INVALID', 'invalid or noncanonical browser handle') }
+  const [owner, session, tab] = values
+  const sessionKey = 'dsh-session:v1:' + encodeURIComponent(JSON.stringify([owner, session]))
+  if (retiredHandles.has(wire) || retiredSessions.has(sessionKey)) throw codedError('BROWSER_HANDLE_STALE', 'the browser handle was released')
+  return { owner, session, tab }
+}
+
+function retireHandle(handle) {
+  handles.delete(handle)
+  addBounded(retiredHandles, handle)
+}
+
+function boundGuest(handle) {
+  wireHandle(handle, 'tab')
+  const entry = handles.get(handle)
+  if (!entry || entry.guest.isDestroyed() || guestById(entry.guest.id) !== entry.guest) {
+    retireHandle(handle)
+    throw codedError('BROWSER_HANDLE_STALE', 'the browser tab handle is stale; list tabs again')
+  }
+  return entry.guest
+}
+
+function bindGuest(handle, guest) {
+  const scope = wireHandle(handle, 'tab')
+  const held = handles.get(handle)
+  if (held && held.guest !== guest) throw codedError('BROWSER_HANDLE_STALE', 'the browser tab was rebound; list tabs again')
+  for (const [key, entry] of handles) {
+    if (entry.guest === guest && key !== handle
+      && (entry.owner !== scope.owner || entry.session === scope.session)) retireHandle(key)
+  }
+  handles.set(handle, { ...scope, guest })
+}
+
+/**
+ * Close exactly the sidebar tab hosting this guest, through the client's own API.
+ *
+ * The guest's identity (a webContents id for webview guests, a lease for native ones) is enough:
+ * `closePanelGuest` refuses anything that does not belong to this conversation's panel, so a close
+ * here can never reach another session's page.
+ *
+ * @param shell - the shell window's webContents.
+ * @param owner - the conversation whose panel owns the tab.
+ * @param guestId - the guest id as `panelGuests` reports it.
+ */
+async function closePanelGuestById(shell, owner, guestId) {
+  const value = await shell.executeJavaScript(`(() => {
+    const api = globalThis.__dshBuiltinBrowser;
+    if (!api || typeof api.closePanelGuest !== 'function') throw new Error('sidebar close API is unavailable; refresh or upgrade the browser plugin client');
+    return JSON.stringify(api.closePanelGuest(${JSON.stringify(owner)}, ${JSON.stringify(guestId)}));
+  })()`, true)
+  let answer
+  try { answer = JSON.parse(value) } catch { throw new Error('invalid sidebar close reply') }
+  if (answer?.ok !== true || answer.closed !== 1) throw new Error(String(answer?.reason ?? 'the sidebar did not close the requested page'))
+  const guest = guestById(guestId)
+  if (guest === undefined) return
+  const deadline = Date.now() + 2_000
+  while (Date.now() < deadline) {
+    if (guestById(guestId) !== guest || guest.isDestroyed()) {
+      for (const [key, entry] of handles) if (entry.guest === guest) retireHandle(key)
+      return
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  throw new Error('the sidebar close action did not remove the requested page')
+}
+
+/**
+ * A guest the panel produced that no handle references. Best-effort: an initialization that failed
+ * after the panel created its guest leaves a live tab behind, and without this the only recovery
+ * (`close`/`releaseSession`) had nothing to close it by.
+ */
+async function discardUnclaimedGuest(shell, owner, guestId) {
+  if (shell === undefined || guestId === null || guestId === undefined) return
+  const guest = guestById(guestId)
+  if (guest === undefined || guest.isDestroyed()) return
+  for (const entry of handles.values()) if (entry.guest === guest) return
+  try { await closePanelGuestById(shell, owner, guestId) } catch { /* best effort */ }
+}
+
+async function dispatch(request, checkCurrent, hooks) {
+  checkCurrent?.()
+  const op = String(request?.op ?? '')
   // Which build is answering. The acceptance script asks this first, because everything else it
   // measures is meaningless if the host is still running the previous bridge.
   if (op === 'version') {
-    return { ok: true, loadedAt: LOADED_AT, protocol: PROTOCOL }
+    const api = globalThis[ACTIVE]?.api
+    const home = resolve(api?.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh'))
+    return { ok: true, loadedAt: LOADED_AT, protocol: PROTOCOL,
+      bridgeVersion: api?.bridgeVersion, bridgeBuild: api?.bridgeBuild,
+      homeId: createHash('sha256').update(process.platform === 'win32' ? home.toLowerCase() : home).digest('hex'),
+      mainExtension: typeof api?.mainExtensions?.status === 'function'
+        ? await api.mainExtensions.status('dsh-builtin-browser') : { code: 'DESKTOP_MAIN_EXTENSION_UNSUPPORTED' } }
   }
+  const shell = await resolveShell()
   if (op === 'list') {
-    pruneClaims()
-    // ONE question to the shell decides three things: this conversation's verified guests, whether
-    // its panel is on screen, and which kind of frame that panel is. It used to be two (an identity
-    // request and a DOM probe), and on a shell whose page answers neither it cost the whole report.
-    const shell = webContents.getAllWebContents().find(g => g.getType() === 'window')
-    const facts = shell === undefined ? undefined : await askPanelFacts(shell, owner)
-    const panelIds = facts?.guests ?? []
-    for (const id of panelIds) {
-      if (!claims.has(id) || claims.get(id) === owner) claims.set(id, owner)
+    const frame = await sidebarFrameKind(shell?.id)
+    if (request.handle === undefined) return { ok: true, protocol: PROTOCOL, frame }
+    const scope = wireHandle(request.handle, 'session')
+    const ids = shell === undefined ? [] : await panelGuestIdsForList(shell, scope)
+    const sidebar = []
+    for (const id of ids) {
+      const guest = guestById(id)
+      if (!guest || guest.isDestroyed() || !['webview', 'native'].includes(guest.getType())) continue
+      let handle
+      for (const [key, entry] of handles) {
+        if (entry.owner === scope.owner && entry.session === scope.session && entry.guest === guest) { handle = key; break }
+      }
+      if (handle === undefined) handle = 'dsh-tab:v1:' + encodeURIComponent(JSON.stringify([scope.owner, scope.session, 'page:' + String(id)]))
+      bindGuest(handle, guest)
+      sidebar.push({ ...describe(guest), id: handle })
     }
-    const all = webContents.getAllWebContents().map(describe)
-    // A guest claimed by another owner is not this caller's to see or to drive. Its id, url and
-    // title are that session's business; handing them over is how a session came to list pages it
-    // never opened. The shell window is always reported: it is what every op drives.
-    //
-    // A guest the renderer could not confirm stays in the report when the ledger says it is this
-    // conversation's: the ledger is the authority on WHO holds a page, and the renderer is only
-    // asked to corroborate it. Dropping it instead reported an empty sidebar for a page that was
-    // on screen, which is what drove the plugin to open a window of its own.
-    const mineOrFree = all.filter(g => g.type !== 'webview' || claims.get(g.id) === owner)
-    return {
-      ok: true,
-      protocol: PROTOCOL,
-      guests: mineOrFree,
-      sidebar: mineOrFree.filter(g => g.type === 'webview'),
-      frame: facts?.frame ?? await sidebarFrameKind(shell?.id),
-    }
+    return { ok: true, protocol: PROTOCOL, sidebar, frame }
   }
   if (op === 'diagnose') {
-    // READ-ONLY: report what the shell's renderer actually contains, so a carrier can be adapted to
-    // a panel shape instead of guessing at one. It never places, focuses or drives anything, and it
-    // answers for nobody — the question is about the page, not about a conversation's ownership.
-    //
-    // Written after a measured mismatch: DSH NEXT 2.0.24-next renders its sidebar browser as a
-    // native view inside `.hmzQAW_viewport` and publishes no `[data-sidebar-right-session]` or
-    // `[data-sidebar-browser-frame]`, so every frame probe answered "none" on a panel the human
-    // could see. Without this op the adapter work could only be done by reading minified sources.
-    const shell = webContents.getAllWebContents().find(contents => contents.getType() === 'window')
+    // Read-only NEXT/host shape diagnostics. No panel is placed, selected, focused or driven.
     if (shell === undefined) return { ok: true, shell: undefined, frame: 'none' }
     const script = `(() => {
       const classes = (root) => Array.from(root.querySelectorAll('[class]')).map(node => String(node.className));
@@ -753,288 +945,96 @@ async function handle(request) {  const op = String(request?.op ?? '')
       return { ok: false, error: 'the renderer answered with something that is not JSON' }
     }
   }
-  if (op === 'closePage') {
-    const id = Number(request.id)
-    if (!Number.isSafeInteger(id) || id <= 0) throw new Error('closePage requires a numeric guest id')
-    const shell = webContents.getAllWebContents().find(g => g.getType() === 'window')
-    if (shell === undefined) throw new Error('no shell window to drive')
-    if (!(await panelGuestIds(shell, owner)).includes(id)) throw new Error('the page does not belong to this conversation panel')
-    pruneClaims()
-    if (claims.has(id) && claims.get(id) !== owner) throw new Error('the page belongs to another session')
-    const value = await shell.executeJavaScript(`(() => {
-      const api = globalThis.__dshBuiltinBrowser;
-      if (!api || typeof api.closePanelGuest !== 'function') {
-        throw new Error('sidebar close API is unavailable; refresh or upgrade the browser plugin client');
+  const scope = wireHandle(request.handle, op === 'collapseSidebar' || op === 'releaseSession' ? 'session' : 'tab')
+  const owner = scope.owner
+  if (op === 'releaseTab') {
+    retireHandle(request.handle)
+    return { ok: true }
+  }
+  if (op === 'releaseSession') {
+    // `closePages` marks the explicit release (releasePage) that asks for the conversation's panel
+    // PAGES to go, not only the handles that name them: a guest whose ensureSidebar failed is bound
+    // to no handle, so retiring handles alone leaves the tab alive and every later open colliding
+    // with it. The panel's own guest list is the complete set — bound or not — and closePanelGuest
+    // scopes every close to this conversation. A plain session close omits the flag so pages keep
+    // living where the client asks for them.
+    const failures = []
+    if (request.closePages === true && shell !== undefined && namesConversation(owner)) {
+      let ids = []
+      try { ids = await panelGuestIds(shell, owner) }
+      catch (error) { failures.push(String(error?.message ?? error)) }
+      for (const id of ids) {
+        try { await closePanelGuestById(shell, owner, id) }
+        catch (error) { failures.push(String(error?.message ?? error)) }
       }
-      return JSON.stringify(api.closePanelGuest(${JSON.stringify(owner)}, ${id}));
-    })()`, true)
-    let answer
-    try { answer = JSON.parse(value) } catch { throw new Error('invalid sidebar close reply') }
-    if (answer?.ok !== true || answer.closed !== 1) throw new Error(String(answer?.reason ?? 'the sidebar did not close the requested page'))
-    const deadline = Date.now() + 2_000
-    while (Date.now() < deadline) {
-      const guest = guestById(id)
-      if (guest === undefined || guest.isDestroyed()) {
-        claims.delete(id)
-        return { ok: true, closed: 1 }
-      }
-      await new Promise(resolve => setTimeout(resolve, 50))
     }
-    throw new Error('the sidebar close action did not remove the requested page')
-  }
-  if (op === 'cdp') {
-    const id = Number(request.id)
-    if (!Number.isSafeInteger(id) || id <= 0) throw new Error('cdp requires a positive numeric guest id')
-    await assertGuestOwner(id, owner)
-    const result = await sendCdp(id, String(request.method ?? ''), request.params)
-    return { ok: true, result, bridgeRequestId: request.bridgeRequestId }
-  }
-  if (op === 'download') {
-    const id = Number(request.id)
-    if (!Number.isSafeInteger(id) || id <= 0) throw new Error('download requires a positive numeric guest id')
-    await assertGuestOwner(id, owner)
-    const guest = guestById(id)
-    if (guest === undefined || guest.isDestroyed() || guest.getType() !== 'webview') throw new Error('download guest is not available')
-    await downloadGuest(guest, request.url, request.savePath)
-    return { ok: true, path: request.savePath }
+    addBounded(retiredSessions, request.handle)
+    for (const [key, entry] of handles) {
+      if (entry.owner === owner && entry.session === scope.session) retireHandle(key)
+    }
+    for (const [key, token] of pendingSidebarOpens) {
+      const values = JSON.parse(decodeURIComponent(key.slice('dsh-tab:v1:'.length)))
+      if (values[0] === owner && values[1] === scope.session) token.cancelled = true
+    }
+    if (failures.length > 0) throw new Error('the sidebar session was released but some pages could not be closed: ' + failures.join('; '))
+    return { ok: true }
   }
   if (op === 'ensureSidebar') {
-    // This conversation's OWN panel, opened through the shell's own navigation — never by
-    // simulating input.
-    //
-    // Every earlier version of this op drove the sidebar the way a human does: Ctrl+T, then a
-    // click on the 「浏览器」guide card, then typing into the address bar. All three land on the
-    // conversation the shell is DISPLAYING, because the shell routes keys and clicks to what it
-    // shows. So a page asked for while the human read another conversation was opened into THAT
-    // one, waiting for the screen to come back cost ten seconds, and when it never came back the
-    // retry loop left a tab per round. Three separate symptoms — "it opened in the wrong place",
-    // "it says it failed", "it opened a dozen browsers" — are one property of that path.
-    //
-    // The renderer can name the conversation instead. `openTabIn(sessionId, …)` is the shell's
-    // own navigation aimed at ONE conversation, and it does not read what is on screen at all —
-    // so this op no longer has an opinion about which conversation is displayed, and there is no
-    // path from here to somebody else's sidebar. DOM is not touched: the call is evaluated on the
-    // global the plugin's own client half published.
+    if (!shell) throw new Error('no shell window to drive')
+    if (!namesConversation(owner)) throw new Error('this host supplied no conversation id, so its own panel cannot be identified')
+    if (handles.has(request.handle)) boundGuest(request.handle)
     const url = request.url === undefined ? '' : String(request.url)
-    const shell = webContents.getAllWebContents().find(contents => contents.getType() === 'window')
-    if (shell === undefined) throw new Error('no shell window to drive')
-    // The request must have named a conversation. `owner` above can be the shared `anonymous` key,
-    // which is right for READS (two agentless calls may share one page) and wrong for PLACING: an
-    // unnamed caller must not create a tab on whichever conversation the shell happens to display.
-    // A blank name is no name, so the placement asks this narrower question than the other ops.
-    if (!namesConversation(request?.owner)) {
-      throw new Error('this host supplied no conversation id, so its own panel cannot be identified')
-    }
-
-    let tabId
-    const ask = async (withUrl) => {
-      // `null` reads, a string places or navigates. Every round of the wait below uses the READ
-      // form, because a wait must never create anything.
-      const answer = await evaluatePanelService(shell.id, owner, withUrl ? url : null, tabId,
-        typeof request.viewId === 'string' ? request.viewId : undefined, request.guestId)
-      if (answer.ok !== true) {
-        // Carry the renderer's own findings into the failure: it is the side that can see why the
-        // lookup missed, and a bare "not mounted" leaves the next reader guessing between a real
-        // absence and a lookup that reads the wrong place.
-        const detail = answer.found === undefined ? '' : ' — renderer found ' + JSON.stringify(answer.found)
-        throw new Error(String(answer.reason) + detail)
+    const deadline = Number.isFinite(request.deadline) ? request.deadline : Date.now() + 30_000
+    if (Date.now() >= deadline) throw codedError('BROWSER_INITIALIZATION_TIMEOUT', 'sidebar initialization deadline expired')
+    checkCurrent?.()
+    const first = await evaluatePanelService(shell.id, owner, url, request.handle, undefined, deadline, request.transactionId, hooks, request.createOnly === true)
+    checkCurrent?.()
+    try {
+      if (first.ok !== true) {
+        const error = codedError(first.code || (first.reason === 'panel-not-displayed' ? PANEL_NOT_DISPLAYED : 'panel-initialization-failed'), 'sidebar unavailable (' + String(first.reason ?? 'renderer refused initialization') + ')')
+        if (first.initialization) error.initialization = first.initialization
+        throw error
       }
-      return answer
-    }
-
-    // Already has a page: reuse it. This is the common case after the first open of a session.
-    //
-    // A read-only caller (the live preview, issue #46) does NOT come through here at all: it uses the
-    // `list` op instead, because this one can drive the shell — that is the difference between "show
-    // me the page" and "let me look at it", and keeping the preview off this path is what stops a
-    // read-only action from moving the reader's layout.
-    const first = await ask(true)
-    tabId = first.tabId
-    if (first.displayed === false) {
-      throw codedError(PANEL_NOT_DISPLAYED, 'the requested conversation is still being displayed; its sidebar will attach after rendering')
-    }
-    if (first.guestId !== null) {
-      claims.set(first.guestId, owner)
-      if (!guestShows(first.guestId, url)) {
-        await sendCdp(first.guestId, 'Page.navigate', { url }).catch(() => undefined)
+      if (first.guestId === null) throw codedError('BROWSER_DOCUMENT_UNACKNOWLEDGED', 'sidebar initialization did not acknowledge a guest')
+      const guest = guestById(first.guestId)
+      if (!guest || guest.isDestroyed() || !['webview', 'native'].includes(guest.getType())) throw codedError('BROWSER_GUEST_CLOSED', 'the acknowledged sidebar guest is gone')
+      if (guest.getType() === 'native') {
+        const admission = wireHandle(guest.scope, 'tab')
+        const state = nativeGuests.state(guest.id)
+        if (admission.owner !== owner || state?.stage !== 'document' || first.nativeState?.guestId !== guest.id
+          || first.nativeState?.generation !== state.generation || first.nativeState?.frameId !== state.frameId
+          || first.nativeState?.loaderId !== state.loaderId) throw codedError('BROWSER_DOCUMENT_UNACKNOWLEDGED', 'native document generation was not acknowledged')
       }
-      return { ok: true, created: false, id: first.guestId, via: 'panel', owner }
-    }
-
-    // A tab was placed, but this conversation is not the one the shell is displaying.
-    //
-    // The shell renders the sidebar of the conversation it SHOWS. A background conversation's panel
-    // exists in its own surface store — which is exactly why the tab could be placed at all — but
-    // it has no DOM, so no webview attaches and no amount of waiting would produce one. Waiting
-    // would turn a true statement into a timeout, and the page is genuinely there: it appears the
-    // moment the conversation is shown.
-    if (first.panel === false) {
-      // Reported as issue #37. This is NOT a lost carrier: the tab exists in this conversation's own
-      // surface store, the conversation is simply not the one on screen, and the page appears the
-      // moment it is. A machine-readable code is what keeps the plugin from concluding the carrier
-      // died — a conclusion that swapped the surface to a separate window and took the open page with
-      // it, because the new window starts blank.
-      throw codedError(
-        PANEL_NOT_DISPLAYED,
-        'a panel was placed in this conversation\'s sidebar, but its page can only attach while the '
-        + 'conversation is the one displayed — show it and the page appears',
-      )
-    }
-
-    // A guest attaches asynchronously once the renderer creates the webview. Poll INSIDE this
-    // conversation's panel, so a guest appearing in any other conversation cannot satisfy the wait
-    // — the scoping is what makes the wait safe.
-    const deadline = Date.now() + (url === '' ? 4_000 : 20_000)
-    while (Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 250))
-      const polled = await ask(false)
-      if (polled.guestId === null) continue
-      claims.set(polled.guestId, owner)
-      if (!guestShows(polled.guestId, url)) {
-        await sendCdp(polled.guestId, 'Page.navigate', { url }).catch(() => undefined)
-      }
-      return { ok: true, created: true, id: polled.guestId, via: 'panel', owner }
-    }
-    throw codedError(
-      PANEL_INITIALIZING,
-      'this conversation\'s browser panel produced no page within its budget '
-      + '(the shell placed no guest in this conversation\'s own sidebar)',
-    )
-  }
-  if (op === 'showTab') {
-    // Bring one browser guest to the front — the "switch to this tab" half of opening a page.
-    //
-    // Without this the desktop bridge had no way to satisfy `showView`, so its host
-    // implementation was an empty method and a newly opened page stayed behind whatever the
-    // human was looking at. Reported as issue #23; the other two carriers already did this
-    // (the self-hosted window re-adds the view, the system browser calls Page.bringToFront).
-    //
-    // The tab strip belongs to the renderer, so raising one means asking the sidebar to do it. A
-    // tab is matched by the title it shows, which is what the sidebar renders from the guest —
-    // the guest's id is not exposed in the DOM.
-    const viewId = Number(request.viewId)
-    if (!Number.isFinite(viewId)) throw new Error('showTab needs a viewId')
-    const guest = webContents.fromId(viewId)
-    if (guest === undefined) throw new Error(`showTab: no guest with id ${viewId}`)
-    // Only a guest this caller holds may be brought forward. Without the check, one session could
-    // switch the sidebar to another session's page — moving the human's view out from under it.
-    await assertGuestOwner(Number(viewId), owner)
-    const shell = webContents.getAllWebContents().find(contents => contents.getType() === 'window')
-    if (shell === undefined) throw new Error('no shell window to drive')
-    // Bind by the exact native guest rather than its title: several tabs can have the same title.
-    if (typeof request.logicalViewId === 'string' && request.logicalViewId !== '') {
-      const shown = await evaluatePanelService(shell.id, owner, '', undefined, request.logicalViewId, viewId)
-      if (shown.ok !== true || shown.guestId !== viewId) {
-        throw new Error('could not select the requested sidebar tab: ' + String(shown.reason ?? 'the requested guest is not displayed yet'))
-      }
-      return { ok: true, verdict: 'SELECTED' }
-    }
-    const wantTitle = String(guest.getTitle() ?? '').trim()
-    const clicked = await evaluateInPanel(shell.id, owner, 'Runtime.evaluate', {
-      expression: `(() => {
-        const scan = (root, out) => {
-          for (const node of root.querySelectorAll('button,[role=button],[role=tab],a')) {
-            out.push(node);
-            if (node.shadowRoot) scan(node.shadowRoot, out);
-          }
-          return out;
-        };
-        const nodes = scan(document, []);
-        for (const frame of Array.from(document.querySelectorAll('iframe'))) {
-          try { if (frame.contentDocument) scan(frame.contentDocument, nodes) } catch { /* cross-origin */ }
+      const existing = handles.get(request.handle)
+      if (existing && existing.guest !== guest) throw codedError('BROWSER_HANDLE_STALE', 'the sidebar returned a replacement guest')
+      let navigation
+      if (first.rendererNavigation || (url !== '' && (first.created || first.navigating))) {
+        if (first.initialization?.stage !== 'attached' || first.initialization.guestId !== String(first.guestId)) {
+          throw codedError('BROWSER_DOCUMENT_UNACKNOWLEDGED', 'the native guest does not match its initialization receipt')
         }
-        const label = (n) => ((n.getAttribute('aria-label') || '') + ' ' + (n.textContent || '') + ' ' + (n.getAttribute('title') || '')).trim();
-        const want = ${JSON.stringify(wantTitle)};
-        // Exact title first, then the tab-like control whose label contains it: a strip may
-        // decorate the label with a close button, and a prefix match would hit the wrong tab
-        // when one title contains another.
-        let hit = nodes.find(n => want !== '' && label(n) === want);
-        if (hit === undefined) hit = nodes.find(n => want !== '' && label(n).includes(want) && /tab|page|标签/i.test(n.getAttribute('role') || n.className || ''));
-        if (hit === undefined) hit = nodes.find(n => want !== '' && label(n).includes(want));
-        if (hit === undefined) return 'NO_TAB_FOR_TITLE';
-        hit.click();
-        return 'CLICKED';
-      })()`,
-      returnByValue: true,
-    })
-    const verdict = String(clicked?.result?.value ?? '')
-    if (verdict !== 'CLICKED') {
-      throw new Error(`could not bring the page to the front (${verdict}; wanted "${wantTitle}")`)
+        navigation = await committedSidebarNavigation(first.guestId, url)
+        checkCurrent?.()
+        if (!navigation) throw codedError('BROWSER_DOCUMENT_UNACKNOWLEDGED', 'the native guest did not acknowledge the requested document')
+      }
+      if (Date.now() >= deadline) throw codedError('BROWSER_DOCUMENT_TIMEOUT', 'sidebar initialization deadline expired')
+      bindGuest(request.handle, guest)
+      if (!request.attachOnly && !guestShows(guest.id, url)) {
+        navigation = await sendCdp(guest.id, 'Page.navigate', { url }, checkCurrent, request.deadline)
+        checkCurrent?.()
+        if (navigation?.errorText) throw codedError('panel-navigation-failed', String(navigation.errorText))
+      }
+      return { ok: true, created: first.created, id: request.handle, via: 'panel', ...navigation ? { navigation } : {} }
+    } catch (error) {
+      // Whatever the panel produced before this failure is now a live tab no handle names, so
+      // `close`/`releaseSession` had nothing to close it by. Retire it here, unless it is already
+      // bound to another handle (the retry that reattaches an existing page).
+      await discardUnclaimedGuest(shell, owner, first?.guestId)
+      throw error
     }
-    return { ok: true, verdict }
-  }
-  if (op === 'closeSidebarBrowser') {
-    // Release the sidebar's browser pages by closing the tabs that host them.
-    //
-    // This is the desktop equivalent of "close the browser window": the guests are destroyed, so
-    // that agent's session ends and its next use starts a fresh page. History survives — it is this
-    // plugin's own file on disk.
-    //
-    // Cookies do NOT survive on the shells measured so far, and this comment used to claim they did
-    // (reported as issue #36). The shell allocates the sidebar's partition as
-    // `dsh-sidebar-browser-<uuid>` with no `persist:` prefix, i.e. an in-memory session, so anything
-    // logged in inside the sidebar is logged out again at the next DSH start. That is the shell's
-    // choice, not something this bridge can change; a carrier whose cookies do persist is the
-    // installed Chrome/Edge one, which keeps its own profile.
-    //
-    // `titles` narrows the release to specific pages. It matters as soon as more
-    // than one session is running: each one owns its own tab (requirements §4), and
-    // ending one session must not tear down another's page. With no titles given the
-    // call means "release everything", which is only appropriate when the caller
-    // knows it owns them all.
-    //
-    // The comment above said that; the code below did not enforce it. It closed every webview
-    // whose title matched — and with no filter, EVERY webview — regardless of which session held
-    // it. So one session's `dsh_browser_reset_session` could destroy another session's page, which is
-    // the worst version of the bleed: not merely seeing someone else's tab, but closing it.
-    //
-    // Ownership is now the outer bound: only guests this owner holds are candidates at all, and
-    // the title filter narrows further within them.
-    pruneClaims()
-    const wanted = Array.isArray(request.titles) ? request.titles.map(title => String(title).slice(0, 24)).filter(title => title !== '') : undefined
-    const guests = webContents.getAllWebContents()
-      .filter(contents => contents.getType() === 'webview')
-      .filter(contents => claims.get(contents.id) === owner)
-    const titles = []
-    for (const guest of guests) {
-      try {
-        if (guest.isDestroyed()) continue
-        const title = guest.getTitle()
-        // With a filter, only the guest we intend to close contributes its title —
-        // otherwise a tab belonging to another session could match by accident.
-        if (wanted !== undefined && !wanted.some(w => title.startsWith(w))) continue
-        titles.push(title)
-      } catch { /* gone mid-read */ }
-    }
-    if (guests.length === 0) return { ok: true, closed: 0 }
-    const shell = webContents.getAllWebContents().find(contents => contents.getType() === 'window')
-    if (shell === undefined) throw new Error('no shell window to drive')
-    if (titles.length === 0 && wanted !== undefined) return { ok: true, closed: 0 }
-    const clicked = await evaluateInPanel(shell.id, owner, 'Runtime.evaluate', {
-      expression: `(() => {
-        const wanted = ${JSON.stringify(titles.map(title => title.slice(0, 24)))};
-        let closed = 0;
-        for (const tab of Array.from(document.querySelectorAll('[role=tab]'))) {
-          const label = (tab.textContent || '').trim();
-          if (!wanted.some(w => label.startsWith(w))) continue;
-          const own = Array.from(tab.querySelectorAll('button')).find(b => /关闭|close/i.test((b.getAttribute('aria-label') || '') + (b.getAttribute('title') || '')));
-          const sibling = Array.from(tab.parentElement ? tab.parentElement.querySelectorAll('button') : []).find(b => /关闭|close/i.test((b.getAttribute('aria-label') || '') + (b.getAttribute('title') || '')));
-          const button = own ?? sibling;
-          if (button !== undefined) { button.click(); closed += 1; }
-        }
-        return closed;
-      })()`,
-      returnByValue: true,
-    })
-    return { ok: true, closed: Number(clicked?.result?.value ?? 0) }
   }
   if (op === 'collapseSidebar') {
-    // An unscoped owner falls back to sendCdp(shell window), whose debugger attachment hangs.
+    if (!shell) throw new Error('no shell window to drive')
     if (!namesConversation(owner)) throw new Error('collapseSidebar requires a conversation id')
-    // Fold the sidebar away so the agent works without occupying the screen. The
-    // guest keeps running — collapsing is presentation, exactly as §3 asks.
-    const shell = webContents.getAllWebContents().find(contents => contents.getType() === 'window')
-    if (shell === undefined) throw new Error('no shell window to drive')
     const folded = await evaluateInPanel(shell.id, owner, 'Runtime.evaluate', {
       expression: `(() => {
         const button = Array.from(document.querySelectorAll('button')).find(b => /收起右侧边栏/.test((b.getAttribute('aria-label') || '') + (b.textContent || '')));
@@ -1044,7 +1044,35 @@ async function handle(request) {  const op = String(request?.op ?? '')
       })()`,
       returnByValue: true,
     })
-    return { ok: true, result: folded?.result?.value, bridgeRequestId: request.bridgeRequestId }
+    return { ok: true, result: folded?.result?.value ?? 'NOT_OPEN' }
+  }
+  if (op === 'adoptPage') {
+    if (!handles.has(request.handle)) {
+      const match = /^page:([1-9]\d*)$/.exec(scope.tab)
+      const ids = shell === undefined ? [] : await panelGuestIds(shell, owner)
+      const guest = match && ids.includes(Number(match[1])) ? guestById(Number(match[1])) : undefined
+      if (!guest || guest.isDestroyed() || guest.getType() !== 'webview') throw codedError('BROWSER_HANDLE_STALE', 'the source page is not in this conversation panel')
+      bindGuest(request.handle, guest)
+    }
+    boundGuest(request.handle)
+    return { ok: true, id: request.handle }
+  }
+  const guest = boundGuest(request.handle)
+  if (op === 'cdp') return { ok: true, result: await sendCdp(guest.id, String(request.method ?? ''), request.params, checkCurrent, request.deadline, request.sessionId) }
+  if (op === 'download') {
+    const transfer = await downloadGuest(guest, request.url, request.savePath)
+    return { ok: true, path: request.savePath, transfer }
+  }
+  if (op === 'showTab') {
+    if (!shell) throw new Error('no shell window to drive')
+    const shown = await evaluatePanelService(shell.id, owner, '', request.handle, guest.id, undefined, undefined, hooks)
+    if (shown.ok !== true || shown.guestId !== guest.id) throw new Error('could not select the requested sidebar tab: ' + String(shown.reason ?? 'the requested guest is not displayed yet'))
+    return { ok: true, verdict: 'SELECTED' }
+  }
+  if (op === 'closePage') {
+    if (!shell) throw new Error('no shell window to drive')
+    await closePanelGuestById(shell, owner, guest.id)
+    return { ok: true, closed: 1 }
   }
   throw new Error(`unknown op ${JSON.stringify(op)}`)
 }
@@ -1074,16 +1102,17 @@ const instanceStartedAt = (() => {
  * by the process that actually owns the listener, and readers are told the pid
  * so they can verify liveness themselves.
  */
-function publishEndpoint(port, token) {
+function publishEndpoint(port, token, dshHome) {
   const payload = {
     port,
     token,
     pid: process.pid,
     startedAt: instanceStartedAt(),
     updatedAt: new Date().toISOString(),
+    ...sidebarCompanionMethods === undefined ? {} : { sidebarCompanion: { protocolVersion: 1, methods: sidebarCompanionMethods } },
   }
   try {
-    const file = endpointFile()
+    const file = endpointFile(dshHome)
     mkdirSync(join(file, '..'), { recursive: true })
     writeFileSync(file, JSON.stringify(payload, null, 2) + '\n')
     return true
@@ -1109,55 +1138,300 @@ const ACTIVE = Symbol.for("dsh-builtin-browser.bridge.active")
  * drops its quit hook. Idempotent and never throws, so the shell can call it
  * before re-importing an edited bridge.
  */
+/** A webview caches its UA at WebContents creation, so each guest needs its own override. */
+const uaConfiguredContents = new WeakSet()
+/** `did-fail-load` handlers attached by start(), keyed by WebContents. */
+const fallbackHandlers = new Map()
+/** Guest session -> the exact proxy config we applied (absent = OS settings are in charge). */
+const proxyApplied = new WeakMap()
+
+/** Cheap liveness check so a stopped proxy daemon never stays pinned into the guest session. */
+function proxyReachable(authority) {
+  const at = String(authority).lastIndexOf(':')
+  if (at <= 0) return Promise.resolve(false)
+  const host = String(authority).slice(0, at)
+  const port = Number(String(authority).slice(at + 1))
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return Promise.resolve(false)
+  return new Promise(resolve => {
+    const socket = netConnect({ host, port })
+    let done = false
+    const finish = ok => { if (done) return; done = true; socket.destroy(); resolve(ok) }
+    socket.setTimeout(400, () => finish(false))
+    socket.once('connect', () => finish(true))
+    socket.once('error', () => finish(false))
+  })
+}
+
+/** Release a previously applied override and let Chromium follow the OS again. */
+async function releaseGuestProxy(session) {
+  try { await session.setProxy({ mode: 'system' }) } catch { /* older Electron */ }
+  try { await session.closeAllConnections?.() } catch { /* older Electron */ }
+  proxyApplied.delete(session)
+  console.log('[dsh-browser-bridge] sidebar guest proxy released (no live proxy)')
+}
+
+/**
+ * Give a Sidebar guest a normal-browser identity and a proxy policy.
+ *
+ * Two independent site-side problems are solved here:
+ *  - "使用环境异常" / security-check banners: Electron's default UA advertises
+ *    the app name and Electron version, so many sites classify the embedded
+ *    webview as an unofficial/automated client.
+ *  - CloudFront/WAF "Request blocked" 403: first-party DeepSeek hosts must not
+ *    be forced through a rules proxy's overseas exit node.
+ */
+async function applySidebarGuestProxy(contents) {
+  try {
+    if (contents.getType() !== 'webview') return
+    const session = contents.session
+    if (!session) return
+
+    // UA is per WebContents: a second tab in an already-configured partition
+    // still caches the UA it was created with, so check each guest separately.
+    if (process.env.DSH_SIDEBAR_UA !== 'off' && !uaConfiguredContents.has(contents)) {
+      const sessionUa = typeof session.getUserAgent === 'function' ? session.getUserAgent() : ''
+      const contentsUa = typeof contents.getUserAgent === 'function' ? contents.getUserAgent() : ''
+      const clean = normalizeGuestUserAgent(sessionUa || contentsUa)
+      const raw = sessionUa || contentsUa
+      if (clean && raw !== clean) {
+        // Only a guest whose UA was actually replaced counts as configured: a
+        // rejected setUserAgent (older Electron, locked session) must stay
+        // retryable instead of being remembered as "done" while the site keeps
+        // seeing `Electron/…` and shows its "unsupported client" banner.
+        let applied = true
+        if (sessionUa && sessionUa !== clean) {
+          if (typeof session.setUserAgent === 'function') {
+            try { await session.setUserAgent(clean) } catch (error) {
+              applied = false
+              console.warn('[dsh-browser-bridge] sidebar guest UA (session) rejected:', error && error.message)
+            }
+          } else applied = false
+        }
+        if (contentsUa && contentsUa !== clean) {
+          if (typeof contents.setUserAgent === 'function') {
+            try { await contents.setUserAgent(clean) } catch (error) {
+              applied = false
+              console.warn('[dsh-browser-bridge] sidebar guest UA (contents) rejected:', error && error.message)
+            }
+          } else applied = false
+        }
+        if (applied) {
+          console.log('[dsh-browser-bridge] sidebar guest UA:', clean)
+          uaConfiguredContents.add(contents)
+        }
+      } else {
+        // Nothing to strip (already clean) or no UA to read: remember it so a
+        // clean guest is not re-checked on every guest creation.
+        uaConfiguredContents.add(contents)
+      }
+    }
+
+    // Proxy policy is partition-wide, but the OS setting can change while the
+    // app is running (VPN / rules proxy switched on or off). Re-evaluate on
+    // every new guest so a later tab picks up the current setting.
+    // DEFAULT: direct. Forcing the OS rules proxy onto the guest measured
+    // 15-20x slower page loads (baidu 21.6s vs 1.1s), and that proxy is also
+    // what returned CloudFront 403 for first-party hosts.
+    const mode = process.env.DSH_SIDEBAR_PROXY_MODE ?? 'direct'
+    if (mode === 'system' || mode === 'off') {
+      if (proxyApplied.has(session)) await releaseGuestProxy(session)
+      return
+    }
+    // resolveProxy reports OUR config once fixed_servers is applied, so it is
+    // only an OS reading while we have not overridden this session.
+    let resolved = ''
+    try { resolved = await session.resolveProxy('https://example.com/') } catch { /* no OS proxy */ }
+    const explicitRules = process.env.DSH_SIDEBAR_PROXY_RULES
+    const config = sidebarProxyConfig({
+      mode,
+      resolved,
+      bypass: process.env.DSH_SIDEBAR_PROXY_BYPASS ?? DEFAULT_SIDEBAR_PROXY_BYPASS,
+      rules: explicitRules,
+    })
+    const signature = config ? JSON.stringify(config) : ''
+    const applied = proxyApplied.get(session)
+
+    // A proxy daemon that has stopped listening must not stay pinned: every
+    // non-bypassed site would fail with ERR_PROXY_CONNECTION_FAILED until the
+    // app restarts. Release it and fall back to the OS setting (DIRECT here).
+    if (applied && !explicitRules && mode !== 'direct') {
+      const parsed = parseSystemProxy(resolved)
+      if (!parsed || !(await proxyReachable(parsed.authority))) {
+        await releaseGuestProxy(session)
+        return
+      }
+    }
+    if (!config) {
+      // No proxy right now: leave the session in system mode so a proxy
+      // enabled later is picked up without an app restart.
+      if (applied) await releaseGuestProxy(session)
+      return
+    }
+    if (applied === signature) return
+    if (!explicitRules && config.mode === 'fixed_servers') {
+      const parsed = parseSystemProxy(resolved)
+      if (!parsed || !(await proxyReachable(parsed.authority))) {
+        if (applied) await releaseGuestProxy(session)
+        return
+      }
+    }
+    await session.setProxy(config)
+    // Pooled sockets created under the previous proxy would keep using it.
+    try { await session.closeAllConnections?.() } catch { /* older Electron */ }
+    proxyApplied.set(session, signature)
+    console.log('[dsh-browser-bridge] sidebar guest proxy:', JSON.stringify(config))
+  } catch (error) {
+    console.error('[dsh-browser-bridge] sidebar guest proxy failed:', error)
+  }
+}
+
 export function stop() {
+  for (const controller of activeRequests) controller.abort(codedError('bridge-request-abandoned', 'the bridge was disposed'))
   const current = globalThis[ACTIVE]
+  if (nativeCapability() !== undefined) void nativeGuests.releaseAll().catch(error => console.error('[dsh-browser-bridge] native release failed:', error))
   globalThis[ACTIVE] = undefined
+  // Detach BEFORE the early return: a reload replaces this module's `start()`,
+  // and a listener left on a live webContents keeps a stale closure alive that
+  // still calls setProxy()/loadURL() behind the new bridge's back.
+  for (const [contents, handler] of fallbackHandlers) {
+    try { contents.removeListener('did-fail-load', handler) } catch { /* destroyed */ }
+  }
+  fallbackHandlers.clear()
   if (!current) return
   try { clearInterval(current.keepalive) } catch { /* ignore */ }
+  for (const socket of current.sockets ?? []) socket.destroy()
   try { current.server.close() } catch { /* already closed */ }
-  try { app.off('will-quit', current.onQuit) } catch { /* ignore */ }
+  try { current.application.off('will-quit', current.onQuit) } catch { /* ignore */ }
+  try { current.application.off('web-contents-created', current.onGuestCreated) } catch { /* ignore */ }
+  try { current.webviewAutofill?.stop() } catch { /* ignore */ }
+  try {
+    const file = endpointFile(current.api?.dshHome)
+    const endpoint = JSON.parse(readFileSync(file, 'utf8'))
+    if (endpoint.token === current.token && endpoint.pid === process.pid) unlinkSync(file)
+  } catch { /* absent, unreadable, or owned by a replacement instance */ }
 }
 
 /** Start the bridge: loopback listener + published endpoint file + token. */
-export function start() {
-  stop()
-  // Drop any debugger attachment this process is still holding.
+export function start(api) {
+  const current = globalThis[ACTIVE]
+  if (current) {
+    const mainOwned = current.api?.owner === 'desktop-main'
+    if (mainOwned && api?.owner !== 'desktop-main') return current.server
+    if (api?.reload !== true && (mainOwned || api?.owner !== 'desktop-main')) return current.server
+    if (typeof current.stop === 'function') current.stop()
+    else stop()
+  }
+  const application = api?.app ?? app
+  const webviewAutofill = createWebviewAutofill({ resolveShell, listContents: () => webContents.getAllWebContents() })
+  // Sidebar guests are created by the shell at any time (including after a
+  // bridge reload), so configure both the existing guests and every future one.
+  // Default policy is direct, which is fast but useless on a machine whose
+  // only route out is the local proxy. Retry such a session ONCE through the
+  // OS proxy on a transport-level failure (DNS/connect/timeout), so "no proxy
+  // configured" environments degrade to the old behaviour instead of a blank
+  // page. HTTP errors (404/500) must not trigger this.
+  const attachProxyFallback = (contents) => {
+    if (contents.getType() !== 'webview' || fallbackHandlers.has(contents)) return
+    const handler = (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame) return
+      if ((process.env.DSH_SIDEBAR_PROXY_MODE ?? 'direct') !== 'direct') return
+      if (!shouldFallbackToSystemProxy(errorCode)) return
+      void (async () => {
+        try {
+          const session = contents.session
+          if (!session) return
+          const resolved = await session.resolveProxy('https://example.com/').catch(() => '')
+          const parsed = parseSystemProxy(resolved)
+          if (!parsed || !(await proxyReachable(parsed.authority))) return
+          const config = {
+            mode: 'fixed_servers',
+            proxyRules: parsed.rules,
+            proxyBypassRules: process.env.DSH_SIDEBAR_PROXY_BYPASS ?? DEFAULT_SIDEBAR_PROXY_BYPASS,
+          }
+          await session.setProxy(config)
+          proxyApplied.set(session, JSON.stringify(config))
+          try { await session.closeAllConnections?.() } catch { /* older Electron */ }
+          console.log('[dsh-browser-bridge] direct failed (' + errorCode + ' ' + errorDescription + '), retrying via system proxy:', parsed.authority)
+          // The probe above takes a few hundred milliseconds. If the guest is
+          // gone, or the user already started another navigation, reloading the
+          // failed URL would silently drag them back to the old page.
+          if (typeof contents.isDestroyed === 'function' && contents.isDestroyed()) return
+          const currentUrl = typeof contents.getURL === 'function' ? contents.getURL() : validatedURL
+          if (currentUrl !== validatedURL) return
+          contents.loadURL(validatedURL).catch(() => undefined)
+        } catch (error) {
+          console.error('[dsh-browser-bridge] proxy fallback failed:', error)
+        }
+      })()
+    }
+    fallbackHandlers.set(contents, handler)
+    contents.on('did-fail-load', handler)
+  }
+
+  // Drop any debugger attachment this process is still holding BEFORE arming webview autofill.
   //
   // An attachment belongs to the webContents, not to this module, so it outlives both the listener
   // and the reload `main.js` performs when the file changes. A stale one is the worst kind of
   // broken: `isAttached()` answers true, so the next bridge skips its own attach, and every command
   // sent into it hangs — no error, no reply, nothing to see. A bridge that has JUST started has no
   // attachments of its own, which makes whatever is attached right now a leftover: safe to drop,
-  // and exact. (If DevTools happens to be open on the shell it loses that session; the shell itself
-  // is unaffected, and that is the cheaper cost.)
+  // and exact. Detaching after the initial guest sweep instead raced autofill's first attach and
+  // could sever the debugger session it had just created. (If DevTools happens to be open on the
+  // shell it loses that session; the shell itself is unaffected, and that is the cheaper cost.)
   try {
     for (const contents of webContents.getAllWebContents()) {
       try { if (contents.debugger.isAttached()) contents.debugger.detach() } catch { /* gone */ }
     }
   } catch { /* no webContents at all; nothing to detach */ }
+  const onGuestCreated = (_event, contents) => {
+    if (contents.getType() === 'webview') contents.setWindowOpenHandler?.(() => ({ action: 'deny' }))
+    webviewAutofill.attach(contents)
+    void applySidebarGuestProxy(contents)
+    attachProxyFallback(contents)
+  }
+  application.on('web-contents-created', onGuestCreated)
+  for (const contents of webContents.getAllWebContents()) {
+    onGuestCreated(undefined, contents)
+  }
   const token = randomBytes(24).toString('hex')
+  const sockets = new Set()
   const server = createServer(socket => {
-    let buffer = ''
+    sockets.add(socket)
+    const controller = new AbortController()
+    const MAX_AUTHED_FRAME_BYTES = 32 * 1024 * 1024
+    const MAX_UNAUTHED_FRAME_BYTES = 64 * 1024
+    let pendingChunks = []
+    let pendingBytes = 0
     let authed = false
-    socket.setEncoding('utf8')
     const authenticationDeadline = setTimeout(() => socket.destroy(), 5_000)
     authenticationDeadline.unref?.()
-    socket.on('close', () => clearTimeout(authenticationDeadline))
+    socket.on('close', () => {
+      sockets.delete(socket)
+      clearTimeout(authenticationDeadline)
+      controller.abort(codedError('bridge-request-abandoned', 'the bridge client disconnected'))
+    })
     socket.on('data', chunk => {
-      if (Buffer.byteLength(buffer, 'utf8') + Buffer.byteLength(chunk, 'utf8') > 32 * 1024 * 1024) {
+      if (pendingBytes + chunk.length > MAX_AUTHED_FRAME_BYTES) {
         socket.destroy()
         return
       }
-      buffer += chunk
-      let newline = buffer.indexOf('\n')
-      while (newline !== -1) {
-        const line = buffer.slice(0, newline).trim()
-        if (Buffer.byteLength(line, 'utf8') > (authed ? 32 * 1024 * 1024 : 64 * 1024)) {
+      let offset = 0
+      while (offset < chunk.length) {
+        const newline = chunk.indexOf(0x0a, offset)
+        if (newline === -1) break
+        const tail = chunk.subarray(offset, newline)
+        const frameBytes = pendingBytes + tail.length
+        if (frameBytes > (authed ? MAX_AUTHED_FRAME_BYTES : MAX_UNAUTHED_FRAME_BYTES)) {
           socket.destroy()
           return
         }
-        buffer = buffer.slice(newline + 1)
-        newline = buffer.indexOf('\n')
+        const frame = pendingChunks.length === 0
+          ? tail
+          : Buffer.concat([...pendingChunks, tail], frameBytes)
+        pendingChunks = []
+        pendingBytes = 0
+        offset = newline + 1
+        const line = frame.toString('utf8').trim()
         if (line === '') continue
         let request
         try { request = JSON.parse(line) } catch {
@@ -1171,7 +1445,7 @@ export function start() {
           return
         }
         if (!authed) {
-          if (request.token !== token) { socket.write(JSON.stringify({ ok: false, error: 'bad token' }) + '\n'); socket.destroy(); return }
+          if (!tokensEqual(request.token, token)) { socket.write(JSON.stringify({ ok: false, error: 'bad token' }) + '\n'); socket.destroy(); return }
           authed = true
           clearTimeout(authenticationDeadline)
           // The authenticating message is NOT a command: a client that sends the
@@ -1179,7 +1453,7 @@ export function start() {
           // (A client may also put the token on its first real request; both work.)
           if (typeof request.op !== 'string' || request.op === '') continue
         }
-        void handle(request)
+        void handle(request, controller.signal)
           // The request id is stamped HERE, at the single point where every answer is written,
           // rather than on the handful of returns that happened to remember it.
           //
@@ -1196,12 +1470,18 @@ export function start() {
             // English sentence to know whether the carrier died or the conversation is just not on
             // screen (issue #37).
             ...error?.code === undefined ? {} : { code: String(error.code) },
+            ...error?.initialization === undefined ? {} : { initialization: error.initialization },
             bridgeRequestId: request.bridgeRequestId,
           }) + '\n'))
       }
+      if (offset < chunk.length) {
+        const rest = offset === 0 ? chunk : chunk.subarray(offset)
+        pendingChunks.push(rest)
+        pendingBytes += rest.length
+      }
       // Authentication may share a TCP chunk with the first real (larger) command. Apply the
       // unauthenticated cap to that frame, not to bytes belonging to an authenticated successor.
-      if (Buffer.byteLength(buffer, 'utf8') > (authed ? 32 * 1024 * 1024 : 64 * 1024)) socket.destroy()
+      if (pendingBytes > (authed ? MAX_AUTHED_FRAME_BYTES : MAX_UNAUTHED_FRAME_BYTES)) socket.destroy()
     })
     socket.on('error', () => { /* client went away */ })
   })
@@ -1209,21 +1489,23 @@ export function start() {
   // Loopback only, port chosen by the OS: the endpoint file is the discovery
   // mechanism, so a fixed port would only add collisions.
   server.listen(0, '127.0.0.1', () => {
+    if (globalThis[ACTIVE]?.server !== server) { server.close(); return }
     const address = server.address()
     const port = typeof address === 'object' && address !== null ? address.port : 0
-    if (publishEndpoint(port, token)) {
+    if (publishEndpoint(port, token, api?.dshHome)) {
       console.log(`[dsh-browser-bridge] listening on 127.0.0.1:${port} (pid ${process.pid})`)
     }
+    void refreshSidebarCompanionMethods().finally(() => publishEndpoint(port, token, api?.dshHome))
   })
   // Re-publish: a reader must never be handed an endpoint owned by a dead shell.
   const keepalive = setInterval(() => {
     const address = server.address()
     const port = typeof address === 'object' && address !== null ? address.port : 0
-    if (port !== 0) publishEndpoint(port, token)
+    if (port !== 0) void refreshSidebarCompanionMethods().finally(() => publishEndpoint(port, token, api?.dshHome))
   }, 15_000)
   keepalive.unref?.()
   const onQuit = () => stop()
-  app.on('will-quit', onQuit)
-  globalThis[ACTIVE] = { server, keepalive, onQuit }
+  application.on('will-quit', onQuit)
+  globalThis[ACTIVE] = { server, keepalive, onQuit, onGuestCreated, stop, api, application, token, sockets, webviewAutofill }
   return server
 }

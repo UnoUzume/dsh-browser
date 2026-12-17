@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { HistoryStore } from '../lib/host/history-store.js'
 import { ElectronBrowserProvider } from '../lib/browser-electron/provider.js'
 
 /** Host stub that lets the test play the human closing a window. */
@@ -22,10 +23,12 @@ function makeHost() {
       return {
         id: `view${++views}`,
         async sendCommand(method, params) {
-          if (method === 'Page.navigate') { loads += 1; current = params.url; return {} }
+          if (method === 'Page.navigate') { loads += 1; current = params.url; return { frameId: 'main', loaderId: String(loads) } }
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', loaderId: String(loads), url: current } } }
+          if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 }
           if (method === 'Runtime.evaluate') {
             const expression = params.expression ?? ''
-            if (expression.includes('timeOrigin')) return { result: { value: `${loads}|complete` } }
+            if (expression === 'document.readyState' || expression.includes('DOMContentLoaded')) return { result: { value: 'complete' } }
             if (expression.includes('document.title')) return { result: { value: `${current}\u0000Example` } }
             return { result: { value: { ok: true } } }
           }
@@ -73,7 +76,8 @@ test('the browsing history of a closed window survives', async () => {
       return ''
     }
   }
-  const p = new ElectronBrowserProvider(host, { history: { file } })
+  const store = new HistoryStore(file)
+  const p = new ElectronBrowserProvider(host, { visitedHistory: store })
   const sid = await p.open('task-1')
   await p.navigate(sid, { url: 'https://example.com/kept' })
 
@@ -87,7 +91,7 @@ test('the browsing history of a closed window survives', async () => {
 
   assert.equal(p.exists(sid), false, 'session ended')
   assert.ok(read().includes('/kept'), 'history is not part of the session')
-  assert.equal(p.visited()[0].url, 'https://example.com/kept', 'still listable afterwards')
+  assert.equal(store.list()[0].url, 'https://example.com/kept', 'still listable afterwards')
 })
 
 test('a notice for an unknown window is ignored, never thrown', async () => {

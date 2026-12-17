@@ -6,88 +6,56 @@ import { join } from 'node:path'
 import vm from 'node:vm'
 
 import { ElectronBrowserProvider } from '../lib/browser-electron/provider.js'
+import { tabIn } from './canonical-fixtures.mjs'
+import { makeHost } from './helpers/provider-host.mjs'
+import { readTabHandle, resolveSessionHandle } from '../lib/browser/handles.js'
+import { DEFAULT_SETTINGS } from '../lib/host/settings-store.js'
+import { executionAuthorityForSettings } from '../lib/compat/execution-authority.js'
+import { a11yPage, readPageValue, snapshotPage, waitForPage } from '../lib/browser/page-operations.js'
+import { scrapePageOperation } from './helpers/scrape-page-operation.mjs'
 
-/**
- * A fake ElectronBrowserViewHost. `sendCommand` simulates the CDP surface the
- * provider drives; per-test knobs live on the returned host (views, showCalls,
- * events, page.wait, and a configurable `evaluate` override).
- */
-function makeHost(overrides = {}) {
-  let counter = 0
-  const views = new Map()
-  const showCalls = []
-  const groupCalls = []
-  const events = { terminate: 0, move: 0, press: 0, release: 0, keyDown: 0, keyUp: 0, focus: 0, order: [], navigateHistory: 0, reload: 0, history: { entries: [], currentIndex: -1 }, insertText: '', keyDownParams: null, evaluates: [] }
-  const mouseSequence = []
-  const page = { url: 'about:blank', wait: { urlOk: true, loadedOk: true, foundOk: true } }
-  let userActionHandler = null
-  const host = {
-    views,
-    showCalls,
-    groupCalls,
-    mouseSequence,
-    events,
-    page,
-    createView() {
-      const id = `view${++counter}`
-      let url = 'about:blank'
-      const handle = {
-        id,
-        sendCommand: async (method, params) => {
-          if (method === 'Page.navigate') { url = params.url; return {} }
-          if (method === 'Page.reload') { events.reload++; return {} }
-          if (method === 'Input.dispatchMouseEvent') {
-            mouseSequence.push(params.type)
-            if (params.type === 'mouseMoved') { events.move++; return {} }
-            if (params.type === 'mousePressed') { events.press++; return {} }
-            events.release++
-            if (events.release === 1 && overrides.failFirstRelease) throw new Error('release fails')
-            return {}
-          }
-          if (method === 'Input.insertText') { events.insertText = params.text; return {} }
-          if (method === 'Input.dispatchKeyEvent') {
-            if (params.type === 'keyDown') { events.keyDown++; events.keyDownParams = params; events.order.push('keyDown') }
-            if (params.type === 'keyUp') { events.keyUp++; events.order.push('keyUp') }
-            return {}
-          }
-          if (method === 'Page.getNavigationHistory') return { entries: events.history.entries, currentIndex: events.history.currentIndex }
-          if (method === 'Page.navigateToHistoryEntry') { events.navigateHistory++; return {} }
-          if (method === 'Runtime.terminateExecution') { events.terminate++; return {} }
-          if (method === 'Page.stopLoading') return {}
-          if (method === 'Runtime.evaluate') {
-            const expr = params.expression || ''
-            // Every evaluate is recorded, so a test can assert that one did NOT happen — which is
-            // the only way to see the blank-tab short-circuit, since its whole effect is the round
-            // trip that is never made.
-            events.evaluates.push(expr)
-            if (expr.includes('urlOk')) return { result: { value: page.wait } }
-            // Only the bare URL probe (currentUrl) is exact; bigger scripts
-            // merely CONTAIN location.href and must reach the overrides.
-            if (expr.trim() === 'location.href') return { result: { value: url } }
-            if (typeof overrides.evaluate === 'function') return overrides.evaluate(method, params)
-            return { result: { value: { ok: true, content: 'x' } } }
-          }
-          return {}
-        },
-        download: overrides.download ?? (async () => {}),
-        ...(overrides.capture !== undefined ? { capture: overrides.capture } : {}),
-        // Keyboard input only reaches a page whose view holds web focus; a
-        // host that cannot focus a view at all omits the method (`noFocus`).
-        ...(overrides.noFocus ? {} : { focus: async () => { events.focus++; events.order.push('focus') } }),
-      }
-      views.set(id, handle)
-      return handle
-    },
-    destroyView(h) { views.delete(h.id) },
-    showView(handle, label) { showCalls.push({ id: handle.id, label }) },
-    groupView(handle, windowId, label) { groupCalls.push({ viewId: handle.id, windowId, label }) },
-    onUserAction(handler) { userActionHandler = handler },
-    userAction(action) { userActionHandler?.(action) },
-    ...(overrides.available !== undefined ? { available: overrides.available } : {}),
-    ...(overrides.presentView !== undefined ? { presentView: overrides.presentView } : {}),
+
+test('source binding retains the exact adopted page and destroys only the unused placeholder', async () => {
+  const host = makeHost()
+  let adopted
+  host.adoptPage = async (id, scope) => {
+    assert.equal(readTabHandle(id).tab, 'page:42')
+    assert.equal(resolveSessionHandle(scope).owner, 'session-owner')
+    adopted = host.createView(id)
+    return adopted
   }
-  return host
-}
+  const provider = new ElectronBrowserProvider(host)
+  const session = await provider.open('session-owner')
+  await provider.bindPage(session, tabIn(session, 'page:42'))
+  assert.equal(host.views.size, 1)
+  assert.equal(host.views.has(adopted.id), true)
+  assert.equal((await provider.listTabs(session))[0].id, tabIn(session, 'page:42'))
+  provider.dispose()
+})
+
+test('closing an adopted carrier page waits for acknowledgement and removes its provider tab', async () => {
+  const host = makeHost()
+  let exists = true
+  let refuse = true
+  const closed = []
+  host.listPages = async scope => exists ? [{ id: tabIn(scope, 'page:42'), url: 'https://example.test/' }] : []
+  host.adoptPage = async id => host.createView(id)
+  host.closePage = async (id, owner) => {
+    closed.push([readTabHandle(id).tab.slice('page:'.length), resolveSessionHandle(owner).owner])
+    if (refuse) throw new Error('close refused')
+    exists = false
+  }
+  const provider = new ElectronBrowserProvider(host)
+  const session = await provider.open('owner')
+  await provider.switchTab(session, tabIn(session, 'page:42'))
+  await assert.rejects(provider.closeTab(session, tabIn(session, 'page:42')), /close refused/)
+  assert.ok((await provider.listTabs(session)).some(tab => tab.id === tabIn(session, 'page:42')))
+  refuse = false
+  await provider.closeTab(session, tabIn(session, 'page:42'))
+  assert.ok((await provider.listTabs(session)).every(tab => tab.id !== tabIn(session, 'page:42')))
+  assert.deepEqual(closed, [['42', 'owner'], ['42', 'owner']])
+  provider.dispose()
+})
 
 /** Poll until fn() is truthy or the budget runs out. */
 async function waitFor(fn, ms = 1000) {
@@ -132,25 +100,21 @@ test('switchTab/closeTab stay inside their own session and reject unknown ids', 
   const sid = await p.open()
   const tabId = (await p.listTabs(sid))[0].id
 
-  // A second session. Tab ids are globally unique, so a bare uuid is accepted for
-  // convenience — but looking it up in the OTHER session is not: that would let a stale
-  // id close or switch a tab belonging to another task (or to the human) and still report
-  // success, which is the opposite of the isolation these tools promise.
+  // A handle from a different session cannot select or close this tab.
   const other = await p.open()
-  await assert.rejects(async () => { await p.switchTab(other, tabId) }, /not open in this session/)
-  await assert.rejects(async () => { await p.closeTab(other, tabId) }, /not open in this session/)
+  await assert.rejects(async () => { await p.switchTab(other, tabId) }, /not open in this (?:owner\/)?session/)
+  await assert.rejects(async () => { await p.closeTab(other, tabId) }, /not open in this (?:owner\/)?session/)
 
   // The tab is untouched by either refusal, and still reachable from its own session.
   assert.ok((await p.listTabs(sid)).some(t => t.id === tabId), 'the other session could not disturb it')
   assert.equal((await p.listTabs(other)).length, 1, 'nor did it gain anything')
   await p.switchTab(sid, tabId)
 
-  // The bare uuid form still works inside the owning session.
-  await p.switchTab(sid, tabId.replace('tab:', ''))
+  await assert.rejects(p.switchTab(sid, readTabHandle(tabId).tab), /invalid tab handle/)
 
   // An id that exists nowhere must THROW (no silent fake success).
-  await assert.rejects(async () => { await p.closeTab(sid, 'tab:does-not-exist') }, /not open in this session/)
-  await assert.rejects(async () => { await p.switchTab(sid, 'tab:does-not-exist') }, /not open in this session/)
+  await assert.rejects(async () => { await p.closeTab(sid, tabIn(sid, 'does-not-exist')) }, /not open in this (?:owner\/)?session/)
+  await assert.rejects(async () => { await p.switchTab(sid, tabIn(sid, 'does-not-exist')) }, /not open in this (?:owner\/)?session/)
   await p.close(sid)
   await p.close(other)
 })
@@ -203,13 +167,28 @@ test('waitFor returns ready when conditions met and a verdict on timeout', async
   const p = new ElectronBrowserProvider(host)
   const sid = await p.open()
   host.page.wait = { urlOk: true, loadedOk: true, foundOk: true }
-  const ok = await p.waitFor(sid, { url: 'https://a.example/' })
+  const ok = await waitForPage(p, sid, { url: 'https://a.example/' })
   assert.equal(ok.ready, true)
 
   host.page.wait = { urlOk: false, loadedOk: true, foundOk: true }
-  const miss = await p.waitFor(sid, { url: 'https://a.example/', timeoutMs: 100 })
+  const miss = await waitForPage(p, sid, { url: 'https://a.example/', timeoutMs: 100 })
   assert.equal(miss.ready, false)
   assert.match(miss.reason, /url/)
+  await p.close(sid)
+})
+
+test('execute that crosses a document navigation fails with an explicit split boundary', async () => {
+  let loader = '0'
+  const host = makeHost({ command: async method => {
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame', loaderId: loader, url: loader === '0' ? 'https://old.example/' : 'https://new.example/' } } }
+    if (method === 'Runtime.evaluate') {
+      loader = '1'
+      return { exceptionDetails: { text: 'Inspected target navigated or closed' } }
+    }
+  } })
+  const p = new ElectronBrowserProvider(host)
+  const sid = await p.open()
+  await assert.rejects(p.execute(sid, { script: 'location.href = "https://new.example/"' }), error => error?.code === 'BROWSER_EXECUTE_NAVIGATION' && /Split the script at the navigation boundary/.test(error.message))
   await p.close(sid)
 })
 
@@ -317,7 +296,7 @@ test('waitFor URL check is same-origin, not a bare prefix', async () => {
     if (method === 'Runtime.evaluate') { lastExpr = params.expression || ''; return { result: { value: { urlOk: true, loadedOk: true, foundOk: true } } } }
     return {}
   }
-  await p.waitFor(sid, { url: 'https://a.example/path' })
+  await waitForPage(p, sid, { url: 'https://a.example/path' })
   assert.ok(lastExpr.includes('want.origin === got.origin'), 'URL match must be scoped to the same origin')
   assert.ok(lastExpr.includes('href === wantUrl'), 'exact match must still be accepted')
   await p.close(sid)
@@ -344,7 +323,7 @@ test('scroll records history and rejects a missing selector', async () => {
   const p = new ElectronBrowserProvider(host)
   const sid = await p.open()
   await p.scroll(sid, { toBottom: true })
-  const h = await p.history(sid)
+  const h = await p.operationJournal.entries(sid)
   assert.equal(h.at(-1).action, 'scroll')
   assert.equal(h.at(-1).ok, true)
   await p.close(sid)
@@ -378,18 +357,19 @@ test('user actions from the host UI route into the session model', async () => {
   assert.equal(tabs.find(t => t.active).url, 'https://a.example/')
   const firstId = tabs[0].id
 
-  host.userAction({ type: 'activateTab', windowId: sid, viewId: 'view1' })
+  host.userAction({ type: 'activateTab', windowId: sid, viewId: firstId })
   await waitFor(async () => (await p.listTabs(sid)).find(t => t.active).id === firstId)
 
   host.userAction({ type: 'reload', windowId: sid })
   await waitFor(() => host.events.reload >= 1)
 
-  host.userAction({ type: 'closeTab', windowId: sid, viewId: 'view2' })
+
+  host.userAction({ type: 'closeTab', windowId: sid, viewId: tabs[1].id })
   await waitFor(async () => (await p.listTabs(sid)).length === 1)
 
   // back at the history start is a successful no-op, recorded in history.
   host.userAction({ type: 'back', windowId: sid })
-  await waitFor(async () => (await p.history(sid)).at(-1).action === 'back')
+  await waitFor(async () => (await p.operationJournal.entries(sid)).at(-1).action === 'back')
 
   // Actions for a gone session are ignored, not errors.
   host.userAction({ type: 'navigate', windowId: 'browser:nope', url: 'https://x.example/' })
@@ -403,17 +383,9 @@ test('user actions from the host UI route into the session model', async () => {
 test('navigate waits for the new document to be parsed before returning', async () => {
   const probes = []
   const host = makeHost({
-    evaluate: (method, params) => {
-      const expr = params.expression || ''
-      if (!expr.includes('performance.timeOrigin')) return { result: { value: { ok: true } } }
+    readyState: () => {
       probes.push(1)
-      // Probe 1 is the pre-navigation read (the OLD document). From probe 2 on,
-      // the committed document is current but still parsing — the exact window
-      // that used to produce a correct title with zero interactive elements.
-      const n = probes.length
-      if (n === 1) return { result: { value: '100|complete' } }
-      if (n <= 3) return { result: { value: '200|loading' } }
-      return { result: { value: '200|interactive' } }
+      return probes.length < 4 ? 'loading' : 'interactive'
     },
   })
   const p = new ElectronBrowserProvider(host)
@@ -422,6 +394,111 @@ test('navigate waits for the new document to be parsed before returning', async 
   assert.equal(probes.length >= 4, true,
     `navigate returned without waiting for the parse (probes: ${probes.length})`)
   await p.close(sid)
+})
+
+test('navigation rejects an unparsed document at the deadline instead of recording success', async t => {
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => clock)
+  const host = makeHost({ readyState: () => { clock += 31_000; return 'loading' } })
+  const provider = new ElectronBrowserProvider(host)
+  const session = await provider.open()
+  await assert.rejects(provider.navigate(session, { url: 'https://example.com/' }), { code: 'BROWSER_DOCUMENT_TIMEOUT' })
+  const entries = await provider.operationJournal.entries(session)
+  assert.equal(entries.some(entry => entry.action === 'navigate' && entry.ok === true), false)
+  assert.equal(host.views.size, 1, 'readiness failure does not create a replacement guest')
+  await provider.close(session)
+})
+
+test('navigation rejects a different committed loader instead of acknowledging its page', async () => {
+  const host = makeHost()
+  const provider = new ElectronBrowserProvider(host)
+  const session = await provider.open()
+  const handle = host.views.values().next().value
+  const send = handle.sendCommand
+  let navigated = false
+  handle.sendCommand = async (method, params) => {
+    const result = await send(method, params)
+    if (method === 'Page.navigate') navigated = true
+    if (method === 'Page.getFrameTree' && navigated) result.frameTree.frame.loaderId = 'superseding-document'
+    return result
+  }
+  await assert.rejects(provider.navigate(session, { url: 'https://example.com/' }), { code: 'BROWSER_NAVIGATION_SUPERSEDED' })
+  await provider.close(session)
+})
+
+test('same-document navigation uses the acknowledged existing loader rather than a grace period', async () => {
+  const host = makeHost()
+  const provider = new ElectronBrowserProvider(host)
+  const session = await provider.open()
+  const handle = host.views.values().next().value
+  const send = handle.sendCommand
+  handle.sendCommand = async (method, params) => {
+    if (method === 'Page.navigate') return { frameId: handle.id }
+    return send(method, params)
+  }
+  await provider.navigate(session, { url: 'https://example.com/#quote' })
+  assert.equal((await provider.operationJournal.entries(session)).at(-1).ok, true)
+  await provider.close(session)
+})
+
+test('a missing navigation acknowledgement is an error, not an empty successful page', async () => {
+  const host = makeHost()
+  const provider = new ElectronBrowserProvider(host)
+  const session = await provider.open()
+  const handle = host.views.values().next().value
+  const send = handle.sendCommand
+  handle.sendCommand = async (method, params) => method === 'Page.navigate' ? {} : send(method, params)
+  await assert.rejects(provider.navigate(session, { url: 'https://example.com/' }), { code: 'BROWSER_DOCUMENT_UNACKNOWLEDGED' })
+  await provider.close(session)
+})
+
+test('cancellation during readiness is not recorded as a successful navigation', async () => {
+  const controller = new AbortController()
+  const reason = new Error('caller cancelled navigation')
+  const host = makeHost({ readyState: () => { controller.abort(reason); return 'interactive' } })
+  const provider = new ElectronBrowserProvider(host)
+  const session = await provider.open()
+  await assert.rejects(provider.navigate(session, { url: 'https://example.com/' }, controller.signal), error => error === reason)
+  assert.equal((await provider.operationJournal.entries(session)).some(entry => entry.action === 'navigate' && entry.ok), false)
+  await provider.navigate(session, { url: 'https://example.com/retry' })
+  await provider.close(session)
+})
+
+test('a closed guest cannot finish a pending readiness acknowledgement', async () => {
+  let provider, session
+  const host = makeHost({ readyState: () => { void provider.close(session); return 'complete' } })
+  provider = new ElectronBrowserProvider(host)
+  session = await provider.open()
+  await assert.rejects(provider.navigate(session, { url: 'https://example.com/' }), { code: 'BROWSER_GUEST_CLOSED' })
+  assert.equal(host.views.size, 0)
+})
+
+test('an older readiness operation cannot acknowledge a newer navigation', async () => {
+  const host = makeHost()
+  const provider = new ElectronBrowserProvider(host)
+  const session = await provider.open()
+  const handle = host.views.values().next().value
+  const send = handle.sendCommand
+  let release
+  let entered
+  const waiting = new Promise(resolve => { entered = resolve })
+  let first = true
+  handle.sendCommand = async (method, params) => {
+    if (first && method === 'Runtime.evaluate' && params.expression.includes('document.readyState')) {
+      first = false
+      entered()
+      await new Promise(resolve => { release = resolve })
+    }
+    return send(method, params)
+  }
+  const older = provider.navigate(session, { url: 'https://example.com/older' })
+  const refused = assert.rejects(older, { code: 'panel-navigation-superseded' })
+  await waiting
+  await provider.navigate(session, { url: 'https://example.com/newer' })
+  await refused
+  release()
+  assert.equal((await provider.operationJournal.entries(session)).filter(entry => entry.action === 'navigate' && entry.ok).length, 1)
+  await provider.close(session)
 })
 
 // Issue #10 (defect 2): Input.* is silently dropped by Chromium for a view
@@ -454,13 +531,61 @@ test('click presents the view before dispatching input, and reports failure', as
   await p2.close(sid2)
 })
 
+for (const explicitError of [false, true]) test(`history and reload recover from error documents (navigate errorText=${explicitError})`, async () => {
+  const host = makeHost()
+  const create = host.createView.bind(host)
+  let unreachable = false
+  let reloadRecovers = false
+  const shown = []
+  host.showView = (_handle, _label, options) => { shown.push(options) }
+  host.createView = identity => {
+    const handle = create(identity)
+    const send = handle.sendCommand
+    handle.sendCommand = async (method, params) => {
+      const result = await send(method, params)
+      if (method === 'Page.navigate') {
+        unreachable = params.url.includes('unreachable')
+        if (unreachable && explicitError) return { ...result, errorText: 'net::ERR_NAME_NOT_RESOLVED' }
+      }
+      if (method === 'Page.reload' && reloadRecovers) unreachable = false
+      if (method === 'Page.navigateToHistoryEntry') unreachable = params.entryId === 2
+      if (method === 'Page.getFrameTree' && unreachable) {
+        Object.assign(result.frameTree.frame, { url: 'chrome-error://chromewebdata/', unreachableUrl: 'https://unreachable.test/' })
+      }
+      return result
+    }
+    return handle
+  }
+  const p = new ElectronBrowserProvider(host, {
+    execution: executionAuthorityForSettings(() => ({ ...DEFAULT_SETTINGS, ui: { ...DEFAULT_SETTINGS.ui, quiet: true } })),
+  })
+  try {
+    const sid = await p.open()
+    await assert.rejects(p.navigate(sid, { url: 'https://unreachable.test/' }), { code: 'BROWSER_NAVIGATION_FAILED' })
+    await p.reload(sid)
+    assert.equal(unreachable, true, 'reload may legitimately land on another error document')
+    host.events.history = { entries: [{ id: 1, url: 'https://reachable.test/' }, { id: 2, url: 'https://unreachable.test/' }], currentIndex: 1 }
+    await p.back(sid)
+    assert.equal(unreachable, false)
+    await p.forward(sid)
+    assert.equal(unreachable, true, 'history may return to an error document')
+    reloadRecovers = true
+    await p.reload(sid)
+    assert.equal(unreachable, false)
+    await p.navigate(sid, { url: 'https://reachable.test/' })
+    assert.equal(host.events.focus, 0)
+    assert.equal(host.events.move, 0)
+    assert.ok(shown.length > 0 && shown.every(options => options.quiet === true))
+  } finally { await p.dispose() }
+})
+
 test('reload issues Page.reload and records history', async () => {
   const host = makeHost()
   const p = new ElectronBrowserProvider(host)
   const sid = await p.open()
   await p.reload(sid)
   assert.equal(host.events.reload, 1)
-  assert.equal((await p.history(sid)).at(-1).action, 'reload')
+  assert.equal((await p.operationJournal.entries(sid)).at(-1).action, 'reload')
   await p.close(sid)
 })
 
@@ -486,7 +611,7 @@ test('a11y returns semantic nodes from the page', async () => {
   // Navigate first: a tab that has never navigated has no committed document, so a11y answers the
   // empty page immediately instead of running the collector (see the blank short-circuit).
   await p.openUrl(sid, { url: 'https://a.example/' })
-  const r = await p.a11y(sid, { maxNodes: 50 })
+  const r = await a11yPage(p, sid, { maxNodes: 50 })
   assert.equal(r.count, 2)
   assert.equal(r.nodes[1].role, 'textbox')
   assert.equal(r.nodes[1].value, 'alice')
@@ -502,7 +627,7 @@ test('form ops setValue/check/select/clear/getValue use the located element', as
       if (expr.includes('element is not a checkbox')) return { result: { value: { ok: true, checked: true } } }
       if (expr.includes('optionValue')) return { result: { value: { ok: true, value: 'cn', text: 'China' } } }
       if (expr.includes('selectedText')) return { result: { value: { ok: true, value: 'cn', selectedText: 'China' } } }
-      if (expr.includes('setNative')) return { result: { value: { ok: true, method: 'input', value: 'hi' } } }
+      if (expr.includes('setNative')) return { result: { value: { ok: true, method: 'input', value: 'hi', submitted: true } } }
       return { result: { value: { ok: true } } }
     },
   })
@@ -511,13 +636,16 @@ test('form ops setValue/check/select/clear/getValue use the located element', as
   const set = await p.setValue(sid, { target: { by: 'css', value: '#user' }, value: 'hi' })
   assert.equal(set.method, 'input')
   assert.match(lastExpr, /#user/)
+  const submitted = await p.setValue(sid, { target: { by: 'css', value: '#user' }, value: 'hi', submit: true })
+  assert.equal(submitted.submitted, true)
+  assert.match(lastExpr, /requestSubmit\(\)/)
   const chk = await p.check(sid, { target: { by: 'text', value: 'Agree' } })
   assert.equal(chk.checked, true)
   const sel = await p.selectOption(sid, { target: { by: 'xpath', value: '//select' }, optionText: 'China' })
   assert.equal(sel.value, 'cn')
   assert.equal(sel.text, 'China')
   await p.clearField(sid, { target: { by: 'css', value: '#user' } })
-  const gv = await p.getValue(sid, { target: { by: 'css', value: '#user' } })
+  const gv = await readPageValue(p, sid, { target: { by: 'css', value: '#user' } })
   assert.equal(gv.value, 'cn')
   await p.close(sid)
 })
@@ -537,34 +665,82 @@ test('click/type with a target locate in-page first', async () => {
   const sid = await p.open()
   await p.click(sid, { target: { by: 'css', value: '#go' } })
   assert.ok(located, 'click located the element in-page')
-  assert.deepEqual((await p.history(sid)).at(-1).params, { target: { by: 'css', value: '#go' } })
+  assert.deepEqual((await p.operationJournal.entries(sid)).at(-1).params, { target: { by: 'css', value: '#go' } })
   await p.type(sid, { text: 'hi', target: { by: 'css', value: '#in' } })
   assert.ok(focused, 'type focused the element first')
   // Regression: typing with a target must NOT drop the text (it used to send
   // an empty insert when a target was present).
   assert.equal(host.events.insertText, 'hi', 'type with target still inserts the text')
-  assert.deepEqual((await p.history(sid)).at(-1).params, { text: 'hi', target: { by: 'css', value: '#in' } })
+  assert.equal(host.events.press, 1, 'type does not replay the locate click on the top document')
+  assert.deepEqual((await p.operationJournal.entries(sid)).at(-1).params, { text: 'hi', target: { by: 'css', value: '#in' } })
   await p.close(sid)
 })
+
+test('type keyEvents dispatches every character as key input', async () => {
+  const host = makeHost()
+  const p = new ElectronBrowserProvider(host)
+  const sid = await p.open()
+  await p.type(sid, { text: 'hi', keyEvents: true })
+  assert.equal(host.events.keyDown, 2)
+  assert.equal(host.events.keyUp, 2)
+  assert.equal(host.events.insertText, 'hi')
+  assert.equal(host.events.insertTextCalls, 0, 'key-events mode does not bulk-insert a prefix')
+  await p.close(sid)
+})
+
+test('type refuses without inserting when nothing editable has focus', async () => {
+  const host = makeHost({ focused: () => ({ editable: false, active: 'BODY' }) })
+  const p = new ElectronBrowserProvider(host)
+  const sid = await p.open()
+  await assert.rejects(p.type(sid, { text: 'field' }), { code: 'BROWSER_TYPE_NO_FOCUS', message: /focus is on BODY; pass a target/u })
+  await assert.rejects(p.type(sid, { text: 'tomsmith', target: { by: 'css', value: '#go' } }), { code: 'BROWSER_TYPE_NO_FOCUS' })
+  assert.equal(host.events.insertText, '', 'no Input.insertText reached the page')
+  const script = host.events.evaluates.find(expr => expr.includes('NON_TEXT_INPUTS'))
+  const classify = (activeElement, designMode = 'off') => ({ ...vm.runInNewContext(script, { document: { activeElement, designMode } }) })
+  assert.deepEqual(classify({ tagName: 'BODY' }), { editable: false, active: 'BODY' })
+  assert.deepEqual(classify(null), { editable: false, active: 'nothing' })
+  assert.deepEqual(classify({ tagName: 'BUTTON' }), { editable: false, active: 'BUTTON' })
+  assert.deepEqual(classify({ tagName: 'INPUT', type: 'text' }), { editable: true, active: 'INPUT', value: '', valueLength: 0 })
+  assert.deepEqual(classify({ tagName: 'INPUT', type: 'password' }), { editable: true, active: 'INPUT', valueLength: 0, sensitive: true })
+  assert.deepEqual(classify({ tagName: 'INPUT', type: 'checkbox' }), { editable: false, active: 'INPUT', value: '', valueLength: 0 })
+  assert.deepEqual(classify({ tagName: 'INPUT', type: 'text', readOnly: true }), { editable: false, active: 'INPUT', value: '', valueLength: 0 })
+  assert.deepEqual(classify({ tagName: 'TEXTAREA' }), { editable: true, active: 'TEXTAREA', value: '', valueLength: 0 })
+  assert.deepEqual(classify({ tagName: 'DIV', isContentEditable: true }), { editable: true, active: 'DIV', value: '', valueLength: 0 })
+  assert.deepEqual(classify({ tagName: 'BODY' }, 'on'), { editable: true, active: 'BODY', value: '', valueLength: 0 })
+  assert.deepEqual(classify({ tagName: 'X-EDITOR' }), { editable: true, active: 'X-EDITOR', sensitive: true }, 'a closed shadow root hides its focused field')
+  assert.deepEqual(classify({ tagName: 'X-BUTTON', shadowRoot: { activeElement: null } }), { editable: false, active: 'X-BUTTON' })
+  assert.deepEqual(classify({ tagName: 'X-FIELD', shadowRoot: { activeElement: { tagName: 'INPUT', type: 'email' } } }), { editable: true, active: 'INPUT', value: '', valueLength: 0 })
+  assert.deepEqual(classify({ tagName: 'IFRAME', contentDocument: { designMode: 'off', activeElement: { tagName: 'BODY' } } }), { editable: false, active: 'BODY' })
+  assert.deepEqual(classify({ tagName: 'IFRAME', contentDocument: null }), { editable: true, active: 'IFRAME', sensitive: true })
+  await p.close(sid)
+})
+
 
 test('scrape extracts items through static CSS fields', async () => {
   let lastExpr = ''
   const host = makeHost({
     evaluate: (_method, params) => {
       lastExpr = params.expression || ''
-      return { result: { value: { ok: true, count: 2, items: [{ title: 'A', url: 'https://a.example/1' }, { title: 'B', url: null }] } } }
+      return { result: { value: { ok: true, total: 3, count: 1, items: [{ title: 'A', url: 'https://a.example/1' }] } } }
     },
   })
   const p = new ElectronBrowserProvider(host)
   const sid = await p.open()
-  const r = await p.scrape(sid, {
+  const r = await scrapePageOperation(p, sid, {
     item: 'div.card',
     fields: [{ name: 'title', selector: 'h3' }, { name: 'url', selector: 'a@href' }],
+    offset: 1,
+    limit: 1,
   })
-  assert.equal(r.count, 2)
-  assert.equal(r.items[1].url, null)
+  assert.equal(r.count, 1)
+  assert.equal(r.total, 3)
+  assert.equal(r.items[0].url, 'https://a.example/1')
   assert.match(lastExpr, /div\.card/)
   assert.match(lastExpr, /a@href/)
+  assert.match(lastExpr, /const windowSkip = 1/)
+  assert.match(lastExpr, /const windowTake = 1/)
+  await scrapePageOperation(p, sid, { item: 'div.card', fields: [{ name: 'title', selector: 'h3' }], limit: 0 })
+  assert.match(lastExpr, /const windowTake = 0/, 'limit zero stays zero so a caller can count matches without rows')
   await p.close(sid)
 })
 
@@ -706,8 +882,8 @@ test('snapshot and a11y answer a blank tab immediately instead of running a coll
   const sid = await p.open()
 
   const started = Date.now()
-  const snap = await p.snapshot(sid)
-  const a11y = await p.a11y(sid, {})
+  const snap = await snapshotPage(p, sid)
+  const a11y = await a11yPage(p, sid, {})
   const elapsed = Date.now() - started
 
   assert.equal(snap.url, '', 'the empty page is reported as empty')
@@ -719,23 +895,6 @@ test('snapshot and a11y answer a blank tab immediately instead of running a coll
   assert.ok(elapsed < 2_000, 'neither call waited on the collector; took ' + String(elapsed) + 'ms')
 
   await p.close(sid)
-})
-
-test('a timed-out read is recoverable: the view is replaced, the tab id survives', () => {
-  // The timeout itself is 30s, so what is asserted here is the SHAPE of the recovery rather than
-  // waiting for it: the error carries a routable code, and the replacement path exists and keeps
-  // the public id. Removing either while refactoring is what this catches.
-  const source = readFileSync(new URL('../src/browser-electron/provider.ts', import.meta.url), 'utf8')
-  assert.match(source, /BROWSER_SNAPSHOT_TIMEOUT/, 'snapshot reports its own code')
-  assert.match(source, /BROWSER_A11Y_TIMEOUT/, 'a11y too')
-  assert.match(source, /private replaceTabWithBlank\(s: Session, tab: Tab\): void \{/,
-    'and a wedged view is replaced in place')
-  // The replacement preserves the id, which is what makes the recovery invisible to callers.
-  assert.match(source, /s\.tabs\[index\] = \{ id: tab\.id, handle, url: '' \}/,
-    'the tab keeps the id its caller holds')
-  // And both timeout branches actually call it.
-  const calls = (source.match(/this\.replaceTabWithBlank\(s, tab\)/g) ?? []).length
-  assert.equal(calls, 2, 'snapshot and a11y both recover, not just one')
 })
 
 // Issue #37's other half: a blank page must not read as a successful, empty read.
@@ -750,7 +909,7 @@ test('a blank page reports itself as blank instead of as a page with no elements
   // The fixture's view starts at about:blank, which is exactly the reported condition: a window
   // that exists and has a document, but nothing opened in it. Before this flag the snapshot answered
   // "(no interactive elements found)" — a success value for a browser showing nothing.
-  const blank = await p.snapshot(sid)
+  const blank = await snapshotPage(p, sid)
   assert.equal(blank.blank, true, 'a view with nothing opened is blank')
   assert.deepEqual(blank.elements, [])
   // Two URLs reach this state, and both are blank: never navigated (''), and the explicit
@@ -762,7 +921,7 @@ test('a blank page reports itself as blank instead of as a page with no elements
   // A real page must NOT carry the flag: it would turn every sparse page into a refusal.
   // https, because navigation refuses non-HTTP(S) schemes by design.
   await p.navigate(sid, { url: 'https://example.com/' })
-  const real = await p.snapshot(sid)
+  const real = await snapshotPage(p, sid)
   assert.equal(real.blank, undefined, 'a real page carries no blank flag')
   await p.close(sid)
 })
@@ -771,7 +930,7 @@ test('a blank page reports itself as blank instead of as a page with no elements
 // The snapshot returned zero elements for a page full of links, because every label came out empty.
 // The collector's own source is the readable evidence here: running it needs a real DOM.
 test('an image-only link takes its name from the image alt', () => {
-  const source = readFileSync(new URL('../src/browser-electron/provider.ts', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('../src/browser-electron/provider-observation.ts', import.meta.url), 'utf8')
   const labelLine = source.slice(source.indexOf('const label = ('), source.indexOf('const label = (') + 700)
   assert.match(labelLine, /imageAlt/,
     'the label expression must consult the image alt')
@@ -793,14 +952,14 @@ test('a page drawn on a canvas reports itself as a canvas, not as empty', async 
   const p = new ElectronBrowserProvider(host)
   const sid = await p.open()
   await p.navigate(sid, { url: 'https://example.com/' })
-  const fresh = await p.snapshot(sid)
+  const fresh = await snapshotPage(p, sid)
   // The fixture page has no canvas, so the flag must be absent — the detector must not fire blind.
   assert.equal(fresh.canvas, undefined, 'a page without a canvas carries no canvas flag')
   await p.close(sid)
 })
 
 test('the canvas detector fires on area alone, not on an empty element list', () => {
-  const source = readFileSync(new URL('../src/browser-electron/provider.ts', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('../src/browser-electron/provider-observation.ts', import.meta.url), 'utf8')
   const at = source.indexOf('let canvas')
   assert.ok(at !== -1, 'the detector exists')
   const block = source.slice(at, at + 900)
@@ -822,16 +981,17 @@ test('the canvas detector fires on area alone, not on an empty element list', ()
 // not found" and nothing in the plugin ever recovered — open, refresh and execute all failed until
 // the browser was restarted. The session id is worthless after that, but the VIEW is fine.
 test('a stale CDP session is rebuilt once instead of failing forever', () => {
-  const source = readFileSync(new URL('../src/browser-electron/system-browser.ts', import.meta.url), 'utf8')
+  const source = ['system-browser-detection.ts','system-browser-lifecycle.ts','system-browser.ts'].map(name => readFileSync(new URL(`../src/browser-electron/${name}`, import.meta.url), 'utf8')).join('\n')
   const at = source.indexOf('const sendWithAttach')
   assert.ok(at !== -1, 'the recovery wrapper exists')
-  const block = source.slice(at, at + 1600)
+  const end = source.indexOf('return await sendWithAttach(session)', at)
+  assert.ok(end !== -1, 'the recovery wrapper has a clear end')
+  const block = source.slice(at, end)
   assert.match(block, /Session with given id not found/, 'it recognises the stale-session error')
   assert.match(block, /this\.views\.delete\(viewId\)/, 'it drops the dead attach')
   assert.match(block, /this\.sessions\.delete\(target\)/, 'and its target mapping')
-  assert.match(block, /const rebuilt = await this\.ensureSession\(viewId\)/, 'then attaches again')
-  assert.match(block, /client\.send\(method, params, rebuilt\)/, 'and retries the command once')
-  // Exactly one retry: a second failure is not a stale id, and looping would hide it.
-  const retries = (block.match(/await client\.send\(method, params, rebuilt\)/g) ?? []).length
-  assert.equal(retries, 1, 'the retry happens exactly once')
+  assert.match(block, /const rebuilt = await this\.reattachTarget\(client, viewId, deadTarget\)/, 'reattaches to live targets directly')
+  assert.match(block, /const rebuilt = await this\.ensureSession\(viewId\)/, 'falls back to ensureSession only when no target was recorded')
+  // Live targets reattach directly without spawning a blank page; missing targets fall back to ensureSession.
+  assert.equal((block.match(/await client\.send\(method, params, rebuilt\)/g) ?? []).length, 2, 'each recovery branch retries once')
 })

@@ -28,13 +28,15 @@ import { createServer } from 'node:http'
 function createFakeBrowser(options = {}) {
   const browserName = options.browserName ?? 'Fake/1.0'
   /** Pages that exist before the client connects; never created by a command. */
-  const preexisting = [...(options.blanks ?? [])]
+  const pageDetails = new Map((options.pages ?? []).map(page => [page.targetId, page]))
+  const preexisting = [...(options.blanks ?? []), ...pageDetails.keys()]
   /** Pages created through `Target.createTarget`. */
   const created = []
   /** Target ids closed through `Target.closeTarget`. */
   const closed = []
   /** Target ids attached through `Target.attachToTarget`, oldest first. */
   const attached = []
+  const commands = []
   /** Whether discovery was turned on before the first listing. */
   let discoveryEnabled = false
   let listedBeforeDiscovery = 0
@@ -46,11 +48,15 @@ function createFakeBrowser(options = {}) {
 
   const server = createServer((request, response) => {
     if (request.url === '/json/version') {
-      response.writeHead(200, { 'content-type': 'application/json' })
-      response.end(JSON.stringify({
-        Browser: browserName,
-        webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/devtools/browser`,
-      }))
+      const reply = () => {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({
+          Browser: browserName,
+          webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/devtools/browser`,
+        }))
+      }
+      if (options.versionDelayMs) setTimeout(reply, options.versionDelayMs)
+      else reply()
       return
     }
     response.writeHead(404)
@@ -77,9 +83,20 @@ function createFakeBrowser(options = {}) {
       const { frames, rest } = decodeFrames(buffered)
       buffered = rest
       for (const frame of frames) {
+        if (frame.opcode === 0x8) {
+          if (options.ignoreClose !== true) {
+            const replyClose = () => {
+              socket.write(encodeFrame('', 0x8), () => socket.end())
+            }
+            if (options.closeReplyDelayMs) setTimeout(replyClose, options.closeReplyDelayMs)
+            else replyClose()
+          }
+          continue
+        }
+        if (frame.opcode !== 0x1) continue
         let message
         try {
-          message = JSON.parse(frame)
+          message = JSON.parse(frame.data)
         } catch {
           continue
         }
@@ -92,6 +109,12 @@ function createFakeBrowser(options = {}) {
   /** Answer the commands the carrier sends, on the live target. */
   function handleCommand(message, state) {
     if (message.id === undefined) return undefined
+    commands.push(message)
+    const answered = options.respond?.(message)
+    if (answered !== undefined) return { id: message.id, sessionId: message.sessionId, ...answered }
+    if (message.method === 'SystemInfo.getProcessInfo') {
+      return { id: message.id, result: { processInfo: options.browserPid ? [{ type: 'browser', id: options.browserPid }] : [] } }
+    }
     if (message.method === 'Target.setDiscoverTargets') {
       discoveryEnabled = true
       return { id: message.id, result: {} }
@@ -104,7 +127,10 @@ function createFakeBrowser(options = {}) {
       const ids = discoveryEnabled ? [...preexisting, ...created] : [...created]
       return {
         id: message.id,
-        result: { targetInfos: ids.map(targetId => ({ targetId, type: 'page', url: 'about:blank' })) },
+        result: options.invalidInventory ? {} : { targetInfos: ids.map(targetId => {
+          const page = pageDetails.get(targetId)
+          return { targetId, type: page?.type ?? 'page', url: page?.url ?? 'about:blank' }
+        }) },
       }
     }
     if (message.method === 'Target.closeTarget') {
@@ -114,7 +140,7 @@ function createFakeBrowser(options = {}) {
     if (message.method === 'Browser.getVersion') {
       // The protocol half of adoption's evidence. A bare-looking product is refused there, so
       // this mirrors the HTTP half rather than answering something the real browser would not.
-      return { id: message.id, result: { product: browserName } }
+      return { id: message.id, result: { product: options.product ?? browserName } }
     }
     if (message.method === 'Target.createTarget') {
       state.targetId = `target-${randomUUID()}`
@@ -144,6 +170,7 @@ function createFakeBrowser(options = {}) {
     get port() { return server.address().port },
     get sessionId() { return lastSessionId },
     get connections() { return connections },
+    get commands() { return [...commands] },
     /** Target ids closed through the protocol, so a test can see what was tidied away. */
     get closed() { return [...closed] },
     /** Target ids attached, so a test can see WHICH page a view ended up on. */
@@ -163,9 +190,17 @@ function createFakeBrowser(options = {}) {
      * `start()`'s own cleanup: a browser that closed its debugging endpoint, or a socket the
      * OS tore down. Nothing has cleared the view and session maps by the time it happens.
      */
+    destroyTarget(targetId) {
+      const event = encodeFrame(JSON.stringify({ method: 'Target.targetDestroyed', params: { targetId } }))
+      for (const socket of sockets) socket.write(event)
+    },
     dropConnections() {
       for (const socket of sockets) socket.destroy()
       sockets.clear()
+    },
+    /** Send a CDP event to every connected client, optionally on one flattened session. */
+    emit(method, params, sessionId) {
+      for (const socket of sockets) socket.write(encodeFrame(JSON.stringify({ method, params, ...sessionId === undefined ? {} : { sessionId } })))
     },
     /** Kill it the way a closed window ends: sockets drop, the port stops answering. */
     async kill() {
@@ -195,28 +230,31 @@ function decodeFrames(buffer) {
       payloadLength = Number(buffer.readBigUInt64BE(start))
       start += 8
     }
+    const opcode = buffer[offset] & 0x0f
     const mask = masked ? buffer.subarray(start, start + 4) : undefined
     if (masked) start += 4
     if (start + payloadLength > buffer.length) break
     const payload = buffer.subarray(start, start + payloadLength)
+    let data = ''
     if (mask !== undefined) {
       const unmasked = Buffer.alloc(payload.length)
       for (let i = 0; i < payload.length; i++) unmasked[i] = payload[i] ^ mask[i % 4]
-      frames.push(unmasked.toString('utf8'))
+      data = unmasked.toString('utf8')
     } else {
-      frames.push(payload.toString('utf8'))
+      data = payload.toString('utf8')
     }
+    frames.push({ opcode, data })
     offset = start + payloadLength
   }
   return { frames, rest: buffer.subarray(offset) }
 }
 
-/** Encode one unmasked text frame (the server side is not required to mask). */
-function encodeFrame(text) {
+/** Encode one unmasked frame (the server side is not required to mask). */
+function encodeFrame(text, opcode = 0x1) {
   const payload = Buffer.from(text, 'utf8')
-  if (payload.length < 126) return Buffer.concat([Buffer.from([0x81, payload.length]), payload])
+  if (payload.length < 126) return Buffer.concat([Buffer.from([0x80 | opcode, payload.length]), payload])
   const header = Buffer.alloc(4)
-  header[0] = 0x81
+  header[0] = 0x80 | opcode
   header[1] = 126
   header.writeUInt16BE(payload.length, 2)
   return Buffer.concat([header, payload])

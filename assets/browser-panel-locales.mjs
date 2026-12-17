@@ -1,0 +1,8 @@
+export { zh } from './browser-panel-locales/zh.mjs'
+export { en } from './browser-panel-locales/en.mjs'
+export { ja } from './browser-panel-locales/ja.mjs'
+export { es } from './browser-panel-locales/es.mjs'
+export { fr } from './browser-panel-locales/fr.mjs'
+export { de } from './browser-panel-locales/de.mjs'
+export { ru } from './browser-panel-locales/ru.mjs'
+export { pt } from './browser-panel-locales/pt.mjs'

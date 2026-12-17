@@ -7,7 +7,8 @@
  * @module dsh-browser/browser/types
  */
 
-import { HarnessError } from '@deepseek-ai/dsh-llm'
+import { HarnessError } from '@deepseek-ai/dsh-error'
+import type { BrowserScrapeRequest } from './scrape-types.ts'
 
 /**
  * Stable identity of one browser session, resolved by the Host through a
@@ -15,27 +16,20 @@ import { HarnessError } from '@deepseek-ai/dsh-llm'
  * `Agent → agentId` uses). The id is opaque to the wire; only the provider
  * and its host binding can interpret it.
  */
-export type BrowserSessionId = string
+export type BrowserSessionId = import('./handles.ts').BrowserSessionWireId
 
 /**
  * What one browser-capable backend is asked to do. Navigation is the minimal
  * operation every provider shares; the seam deliberately keeps the request
  * minimal so a provider swap never changes how the model asks.
  */
+
 export interface BrowserNavigateRequest {
-  /**
-   * The URL to open. Admission (HTTP(S) only) is provider-owned; the seam
-   * itself does not police credentials or private/localhost targets — a
-   * shared real browser legitimately reaches local dev servers.
-   */
+  /** The URL to open. Admission (HTTP(S) only) is provider-owned; the seam does not police credentials or private/localhost targets — a shared real browser legitimately reaches local dev servers. */
   readonly url: string
 }
 
-/**
- * Click at viewport coordinates. Coordinates are viewport-relative pixels in
- * the session's own coordinate space — the same space the human interacts
- * with, so a real view and a relay agree without scaling.
- */
+/** Click at viewport coordinates, in the session's own viewport-relative CSS pixel space — the same space the human interacts with, so a real view and a relay agree without scaling. */
 export interface BrowserClickRequest {
   /** Viewport-relative x in CSS pixels. */
   readonly x: number
@@ -72,6 +66,10 @@ export interface BrowserClickSequenceResult {
 export interface BrowserTypeRequest {
   /** The text to insert. */
   readonly text: string
+  /** Optional element to focus before inserting. */
+  readonly target?: BrowserElementTarget
+  /** Dispatch key events for every character instead of bulk-inserting the prefix. */
+  readonly keyEvents?: boolean
 }
 
 /** Scroll the page: by pixel deltas, to an element, or to top/bottom. */
@@ -93,20 +91,22 @@ export interface BrowserKeyRequest {
   /** Key name from the supported set (see the dsh_browser_key tool). */
   readonly key: string
 }
-
+export interface BrowserObservationFrameMetadata { readonly frameTargetId?: string; readonly frameId?: string; readonly frameOrigin?: string; readonly backendNodeId?: number; readonly closedShadow?: boolean; readonly observationPosition?: 'above fold' | 'below fold' | 'in viewport'; readonly observationInView?: boolean; readonly observationNear?: boolean; readonly observationLandmark?: string; readonly observationChrome?: boolean; readonly observationWidth?: number; readonly observationHeight?: number }
 /**
  * How to find one element for a targeted interaction (form controls, clicks,
- * typing). `text` matches an element's own visible text — exact first, then
- * contains, deepest element preferred (so a button inside a card wins over
- * the card itself).
+ * typing). `text` matches visible text or an accessible label — exact
+ * first, then contains, deepest element preferred. Several visible logical
+ * matches are ambiguous and refused unless `index` explicitly chooses one.
  */
-export interface BrowserElementTarget {
+export interface BrowserElementTarget extends BrowserObservationFrameMetadata {
   /** Locator kind. */
   readonly by: 'css' | 'text' | 'xpath'
   /** The CSS selector / visible text / XPath expression. */
   readonly value: string
-  /** 0-based index of the match to use. Default 0. */
+  /** 0-based index of the match to use. CSS/XPath default to 0; text needs it when ambiguous. */
   readonly index?: number
+  /** Internal observation citation: index of the document/shadow root captured with the selector. */
+  readonly rootIndex?: number
 }
 
 /** Set the value of one input/textarea/select/contenteditable. */
@@ -117,14 +117,38 @@ export interface BrowserSetValueRequest {
   readonly value: string | number | boolean
   /** Element-lookup budget in ms. Default 5000. */
   readonly timeoutMs?: number
+  /** Submit the containing form after replacing the value. */
+  readonly submit?: boolean; readonly append?: boolean
 }
 
 /** Result of a single setValue. */
 export interface BrowserSetValueResult {
   /** How the value was applied: input | textarea | select | contenteditable. */
   readonly method: string
-  /** The value as applied. */
+  /** The value as applied; password inputs return a hidden marker instead of plaintext. */
   readonly value: string
+  /** True when the target is a password input. */
+  readonly sensitive?: boolean
+  /** Whether the value read back after input/change matched the requested value; passwords compare length only. */
+  readonly readbackVerified?: boolean
+  /** The input type or control kind that was read back, when known. */
+  readonly inputType?: string
+  /** Whether a requested form submission happened. */
+  readonly submitted?: boolean
+  /** Why a non-sensitive readback mismatched: filtered_or_truncated | reordered | mismatch. */
+  readonly readbackMismatch?: string
+}
+
+/** Result of inserting text. */
+export interface BrowserTypeResult {
+  /** True when the focused target is a password input. */
+  readonly sensitive?: boolean
+  /** Whether bounded readback evidence matched the typed text. Omitted when the field shape cannot be read. */
+  readonly readbackVerified?: boolean
+  /** Read-back editable value when it is safe to expose; password values are never returned. */
+  readonly actualValue?: string
+  /** Why a non-sensitive readback mismatched: filtered_or_truncated | reordered | mismatch. */
+  readonly readbackMismatch?: string
 }
 
 /** Check/uncheck one checkbox or radio. */
@@ -157,6 +181,25 @@ export interface BrowserSelectResult {
   readonly value: string
   /** The selected option's visible text. */
   readonly text: string
+  /** Readback verification when available (ARIA combobox selections). */
+  readonly readbackVerified?: boolean
+  /** Control kind when the target was not a native <select>. */
+  readonly inputType?: string
+}
+
+
+/** Result of clearing one control. */
+export interface BrowserClearResult {
+  /** Whether the clear operation completed. */
+  readonly cleared: boolean
+  /** The control kind used for the clear. */
+  readonly method?: string
+  /** Whether post-clear readback matched the expected empty/unchecked state. */
+  readonly readbackVerified?: boolean
+  /** Read-back empty value or boolean state when safe to expose. */
+  readonly actualValue?: string
+  /** The input type or control kind that was read back, when known. */
+  readonly inputType?: string
 }
 
 /** Clear one input/textarea/contenteditable (or uncheck a checkbox/radio). */
@@ -185,34 +228,8 @@ export interface BrowserGetValueResult {
   readonly selectedText?: string
 }
 
-/** One field of a scrape: a name plus a selector (optionally `selector@attr`). */
-export interface BrowserScrapeField {
-  /** Output key. */
-  readonly name: string
-  /**
-   * CSS selector relative to each item; append `@attr` to take an attribute
-   * instead of text (`a@href` returns an absolute URL for links).
-   */
-  readonly selector: string
-}
+export type { BrowserScrapeField, BrowserScrapeRequest, BrowserScrapeResult, BrowserScrapeScrollCollect } from './scrape-types.ts'
 
-/** Extract structured data from repeated DOM items (static, CSP-safe). */
-export interface BrowserScrapeRequest {
-  /** Required: CSS selector of each result container (e.g. `div.card`). */
-  readonly item: string
-  /** Field map: name -> selector[@attr]. */
-  readonly fields: readonly BrowserScrapeField[]
-  /** Wait budget for the item selector to appear. Default 5000. */
-  readonly timeoutMs?: number
-}
-
-/** Structured extraction result. */
-export interface BrowserScrapeResult {
-  /** Number of items extracted. */
-  readonly count: number
-  /** One object per item; missing fields are null. */
-  readonly items: readonly Record<string, string | null>[]
-}
 
 /** One field of a batch form fill. Match by selector, or by name/label/placeholder. */
 export interface BrowserFillField {
@@ -226,6 +243,10 @@ export interface BrowserFillField {
   readonly placeholder?: string
   /** Field kind; defaults to text. */
   readonly kind?: 'text' | 'textarea' | 'checkbox' | 'radio' | 'select'
+  /** Internal observation citation: deep-DOM root index that owns selector/name evidence. */
+  readonly rootIndex?: number
+  /** Internal observation citation: 0-based occurrence among equivalent matches in that root. */
+  readonly index?: number
   /** Value to set: string, number, or boolean (checkbox/radio). For a
    *  multi-select or radio group, the option value (or visible text). */
   readonly value: string | number | boolean
@@ -250,6 +271,16 @@ export interface BrowserFillFieldResult {
   readonly method?: string
   /** Error text when the field could not be filled. */
   readonly error?: string
+  /** Stable error class when one is known, such as invalid_typed_value/not_enabled/not_editable. */
+  readonly errorClass?: string
+  /** Whether post-input readback matched the requested value; passwords compare length only. */
+  readonly readbackVerified?: boolean
+  /** Read-back value or boolean state when safe to expose; password values are omitted. */
+  readonly actualValue?: string
+  /** The input type or control kind that was read back, when known. */
+  readonly inputType?: string
+  /** Why a non-sensitive readback mismatched: filtered_or_truncated | reordered | mismatch. */
+  readonly readbackMismatch?: string
 }
 
 /** Outcome of a batch form fill. */
@@ -260,7 +291,7 @@ export interface BrowserFillResult {
   readonly submitted: boolean
 }
 
-/** Wait request: poll until the page is ready (and optional URL/selector). */
+/** Wait request: poll until text/URL/selector/time conditions are met. */
 export interface BrowserWaitRequest {
   /** Maximum wait in ms. Default 30000. */
   readonly timeoutMs?: number
@@ -272,8 +303,24 @@ export interface BrowserWaitRequest {
   readonly url?: string
   /** Optional CSS selector that must exist (top document or same-origin frames). */
   readonly selector?: string
-  /** Wait for the page load (readyState complete). Default true. */
+  /** Optional visible text that must appear. */
+  readonly text?: string
+  /** Optional visible text that must disappear. When `text` is also present, either text outcome completes the text condition. */
+  readonly textGone?: string
+  /** Fixed time that must pass, in ms. */
+  readonly timeMs?: number
+  /** How several unrelated conditions combine. Default all: every supplied condition must be met. */
+  readonly match?: 'all' | 'any'
+  /** Also wait for page load (readyState interactive/complete). Default true only when no other condition is supplied. */
   readonly loaded?: boolean
+}
+
+/** One wait condition's final evidence. */
+export interface BrowserWaitCondition {
+  readonly kind: 'text' | 'textGone' | 'url' | 'selector' | 'time' | 'load'
+  readonly expected: string
+  readonly satisfied: boolean
+  readonly actual?: string
 }
 
 /** Outcome of a wait: whether the condition was met before the budget ran out. */
@@ -281,6 +328,12 @@ export interface BrowserWaitResult {
   readonly ready: boolean
   /** Why the wait ended: 'condition met' or a short explanation of the miss. */
   readonly reason: string
+  /** Human-readable conditions that were met. */
+  readonly satisfied?: readonly string[]
+  /** Human-readable conditions still missing when the wait ended. */
+  readonly missing?: readonly string[]
+  /** Per-condition evidence. */
+  readonly conditions?: readonly BrowserWaitCondition[]
 }
 
 /**
@@ -321,6 +374,17 @@ export interface BrowserScreenshotRequest {
   readonly maxWidth?: number
   /** Downscale to fit within this height (aspect preserved). */
   readonly maxHeight?: number
+  /**
+   * Capture only this region, in document CSS pixels. Used by the reference
+   * service for a masked visible-region snapshot; the tool layer does not
+   * expose it, so ordinary screenshots keep their existing behaviour.
+   */
+  readonly clip?: {
+    readonly x: number
+    readonly y: number
+    readonly width: number
+    readonly height: number
+  }
 }
 
 /** Download options: fetch a URL into a local file, keeping the session's cookies. */
@@ -329,6 +393,48 @@ export interface BrowserDownloadRequest {
   readonly url: string
   /** Absolute path of the file to write. */
   readonly savePath: string
+}
+
+/** Non-secret network facts a carrier can prove about one download response. */
+export interface BrowserDownloadNetworkEvidence {
+  /** Which trusted browser path produced the response bytes. */
+  readonly mechanism: 'browser-session-network'
+  /** Origin of the final response after redirects; never the full URL, whose query can carry secrets. */
+  readonly finalOrigin: string
+  /** HTTP status of the final response. */
+  readonly status: number
+  /** Whether the request followed at least one redirect. */
+  readonly redirected: boolean
+  /** Bytes received from the response stream. */
+  readonly bytes: number
+  /** SHA-256 of the response stream bytes, lowercase hex. */
+  readonly sha256: string
+}
+
+/** Non-secret provenance evidence tying the committed artifact to the browser response stream. */
+export interface BrowserDownloadProvenance {
+  /** Which trusted browser path produced the response bytes. */
+  readonly mechanism: 'browser-session-network'
+  /** Origin of the final response after redirects; never the full URL, whose query can carry secrets. */
+  readonly finalOrigin: string
+  /** HTTP status of the final response. */
+  readonly status: number
+  /** Whether the request followed at least one redirect. */
+  readonly redirected: boolean
+  /** True when the response-stream digest and the committed-file digest match exactly. */
+  readonly networkVerified: boolean
+}
+
+/** Non-secret evidence about the file a download committed. */
+export interface BrowserDownloadResult {
+  /** The admitted local path. */
+  readonly path: string
+  /** Bytes read from the committed file while hashing it. */
+  readonly bytes?: number
+  /** SHA-256 digest of those committed-file bytes, lowercase hex. This is an artifact hash, not by itself proof of network origin. */
+  readonly sha256?: string
+  /** Browser-network provenance for the artifact, when the carrier supplies a trusted network path. */
+  readonly provenance?: BrowserDownloadProvenance
 }
 
 /** A serializable cookie, exported from or imported into the browser session. */
@@ -357,6 +463,12 @@ export interface BrowserExecuteRequest {
   readonly args?: readonly unknown[]
   /** Evaluation budget in ms; a wedged page rejects with a timeout. Default 30000. */
   readonly timeoutMs?: number
+  /**
+   * Plugin-owned fixed infrastructure script. Tool handlers must never forward caller-controlled
+   * script text with this marker; it exists so probes, annotations, and reference capture do not
+   * depend on the operator's arbitrary-script permission.
+   */
+  readonly trustedInternal?: boolean
 }
 
 /**
@@ -368,13 +480,39 @@ export type BrowserPageOperationRequest =
   | { readonly operation: 'probe'; readonly method: BrowserProbeMethod; readonly args?: readonly unknown[] }
   | { readonly operation: 'text'; readonly text: string }
   | { readonly operation: 'url' }
+  | { readonly operation: 'pulse' }
+  | ({ readonly operation: 'snapshot' } & BrowserSnapshotRequest)
+  | { readonly operation: 'detectChallenge' }
+  | { readonly operation: 'pageEpoch' }
+  | { readonly operation: 'fillSavedLogin'; readonly credentialId: string; readonly origin: string; readonly expectedEpoch?: unknown }
+  | { readonly operation: 'getNetworkHistory'; readonly reset?: boolean }
+  | ({ readonly operation: 'waitFor' } & BrowserWaitRequest)
+  | ({ readonly operation: 'a11y' } & BrowserA11yRequest)
+  | { readonly operation: 'fetch'; readonly url: string; readonly init: { readonly method?: string; readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly timeoutMs?: number; readonly maxBytes?: number; readonly redirect?: 'follow' | 'error' } }
   | { readonly operation: 'drag'; readonly from: { x: number; y: number }; readonly to: { x: number; y: number }; readonly steps: number }
+  | { readonly operation: 'pointer'; readonly action: 'down' | 'move' | 'up'; readonly x?: number; readonly y?: number } | { readonly operation: 'hover'; readonly x: number; readonly y: number }
   | { readonly operation: 'upload'; readonly target: { by: 'css' | 'text' | 'xpath'; value: string }; readonly file: { name: string; mime: string; base64: string } }
+  | ({ readonly operation: 'scrape' } & BrowserScrapeRequest)
+  | ({ readonly operation: 'content' } & BrowserContentRequest)
+  | ({ readonly operation: 'getValue' } & BrowserGetValueRequest)
+  | ({ readonly operation: 'setValue' } & BrowserSetValueRequest)
+  | ({ readonly operation: 'check' } & BrowserCheckRequest)
+  | ({ readonly operation: 'selectOption' } & BrowserSelectRequest)
+  | ({ readonly operation: 'clearField' } & BrowserClearRequest)
+  | ({ readonly operation: 'fillForm' } & BrowserFillRequest)
+  | ({ readonly operation: 'click' } & (BrowserClickRequest | { readonly target: BrowserElementTarget }))
+  | ({ readonly operation: 'clickSequence' } & BrowserClickSequenceRequest)
+  | ({ readonly operation: 'type' } & BrowserTypeRequest)
+  | ({ readonly operation: 'scroll' } & BrowserScrollRequest)
+  | ({ readonly operation: 'key' } & BrowserKeyRequest)
+  | ({ readonly operation: 'navigate' } & BrowserNavigateRequest)
+  | { readonly operation: 'reload' }
+  | { readonly operation: 'back' }
+  | { readonly operation: 'forward' }
 
 /** Provider-owned probe operations; JavaScript properties such as constructor are excluded. */
-export type BrowserProbeMethod = 'read' | 'clear' | 'settle' | 'find' | 'overlayAt' | 'summary'
-  | 'findText' | 'hoverAt' | 'setDialogPolicy' | 'dialogStatus' | 'networkCursor'
-
+export type BrowserProbeMethod = 'read' | 'clear' | 'settle' | 'find' | 'overlayAt' | 'summary' | 'scanRoots'
+  | 'findText' | 'hoverAt' | 'setDialogPolicy' | 'dialogStatus' | 'setNetworkBodyCapture' | 'networkCursor' | 'dataSources' | 'loginStatus' | 'checkoutEvidence' | 'locate'
 /**
  * Result of an execute. Mirrors CDP `Runtime.evaluate` semantics: either a
  * value (by value, not by reference) or the exception thrown.
@@ -387,7 +525,7 @@ export type BrowserExecuteResult =
  * One interactive element in a snapshot, with a stable reference number the
  * tool layer (and the model) can cite to target the element.
  */
-export interface BrowserSnapshotElement {
+export interface BrowserSnapshotElement extends BrowserObservationFrameMetadata {
   /** 1-based reference number, stable for the lifetime of one snapshot. */
   readonly ref: number
   /** Element kind: 'input' | 'button' | 'link' | 'textarea' | 'select' | 'checkbox' | 'other'. */
@@ -400,11 +538,35 @@ export interface BrowserSnapshotElement {
   readonly x: number
   readonly y: number
   /**
-   * True when the element lives inside an (same-origin) iframe: coordinates
-   * are still top-document, but DOM selectors are frame-scoped — reach the
-   * element via `iframe.contentDocument` in dsh_browser_execute.
+   * True when the element lives inside a same-origin iframe: coordinates are still
+   * top-document, and snapshot/a11y refs already resolve into the frame — pass the
+   * printed ref back as target.ref. Cross-origin frames fail closed and never appear.
    */
   readonly frame?: boolean
+  /** Internal observation citation: deep-DOM root index that owns selector. Not model-facing output. */
+  readonly rootIndex?: number
+}
+
+/** Bounded scope for the fixed snapshot operation. */
+export interface BrowserSnapshotRequest {
+  /** CSS selector limiting collection to matching region(s), including open-shadow/iframe traversal. */
+  readonly selector?: string
+  /** Internal observation citation: deep-DOM root index in which selector is scoped. */
+  readonly rootIndex?: number
+  /** Maximum DOM depth below the scoped root; omitted means unlimited. */
+  readonly depth?: number
+  /** Restrict collection to elements intersecting the current viewport. Default false. */
+  readonly viewportOnly?: boolean
+}
+
+/** Count of controls a truncated observation omitted within one landmark region. */
+export interface BrowserOmittedRegion {
+  /** Landmark region the omitted controls live in: nav | header | main | aside | footer | dialog | other. */
+  readonly region: string
+  /** Number of omitted controls in this region and position. */
+  readonly count: number
+  /** Where the omitted controls sit relative to the current viewport. */
+  readonly position?: 'above fold' | 'below fold' | 'in viewport'
 }
 
 /**
@@ -420,6 +582,8 @@ export interface BrowserSnapshotResult {
   readonly elements: readonly BrowserSnapshotElement[]
   /** True when the snapshot was truncated (element cap reached). */
   readonly truncated: boolean
+  /** Probe mutation generation captured atomically with these rows, when available. */
+  readonly mutationGeneration?: number
   /** Human-verification challenge blocking the page, when one is detected. */
   readonly challenge?: BrowserChallenge
   /**
@@ -443,6 +607,8 @@ export interface BrowserSnapshotResult {
    * caller must switch to a screenshot and coordinate input rather than conclude the page is empty.
    */
   readonly canvas?: boolean
+  /** Landmark-region counts of controls left out when the snapshot was truncated. */
+  readonly omittedRegions?: readonly BrowserOmittedRegion[]
 }
 
 /**
@@ -451,7 +617,7 @@ export interface BrowserSnapshotResult {
  * with tag/attribute inference as fallback; coordinates are top-document
  * viewport-relative so the node can also be driven by click/type.
  */
-export interface BrowserA11yNode {
+export interface BrowserA11yNode extends BrowserObservationFrameMetadata {
   /** 1-based reference number, stable for the lifetime of one a11y call. */
   readonly ref: number
   /** ARIA role: button | link | textbox | checkbox | radio | combobox | … */
@@ -469,7 +635,7 @@ export interface BrowserA11yNode {
   readonly value?: string
   /** ARIA/DOM states: enabled/disabled/checked/unchecked/expanded/… */
   readonly states: readonly string[]
-  /** DOM depth (within its document), for reconstructing the tree. */
+  /** Tree depth: relative to the scoped region when `selector` is used, otherwise DOM depth. */
   readonly depth: number
   /** Element tag name (lowercase). */
   readonly tag: string
@@ -486,14 +652,24 @@ export interface BrowserA11yNode {
   readonly y: number
   /** True when the node lives inside a same-origin iframe. */
   readonly frame?: boolean
+  /** Internal observation citation: deep-DOM root index that owns selector. Not model-facing output. */
+  readonly rootIndex?: number
 }
 
-/** A11y tree request: what to include and how many nodes to return. */
+/** A11y tree request: what to include, where to look, and how many nodes to return. */
 export interface BrowserA11yRequest {
+  /** Internal observation citation: deep-DOM root index in which selector is scoped. */
+  readonly rootIndex?: number
   /** Include hidden elements (display:none, hidden, aria-hidden). Default false. */
   readonly includeHidden?: boolean
   /** Maximum nodes returned. Default 500; clamped to 10-5000. */
   readonly maxNodes?: number
+  /** Optional CSS selector limiting collection to matching region(s); useful on large dynamic pages. */
+  readonly selector?: string
+  /** Maximum depth below the scoped root; omitted means unlimited. */
+  readonly depth?: number
+  /** Restrict collection to nodes intersecting the current viewport. Default false. */
+  readonly viewportOnly?: boolean
 }
 
 /** The page's accessibility tree, flattened into a numbered node list. */
@@ -508,6 +684,10 @@ export interface BrowserA11yResult {
   readonly nodes: readonly BrowserA11yNode[]
   /** True when the result was truncated (maxNodes reached). */
   readonly truncated: boolean
+  /** Probe mutation generation captured atomically with these nodes, when available. */
+  readonly mutationGeneration?: number
+  /** Landmark-region counts of nodes left out when the tree was truncated. */
+  readonly omittedRegions?: readonly BrowserOmittedRegion[]
 }
 
 /**
@@ -518,10 +698,14 @@ export interface BrowserA11yResult {
 export interface BrowserChallenge {
   /** Whether a challenge currently blocks the page. */
   readonly blocked: boolean
-  /** Machine-readable kind: cloudflare | hcaptcha | recaptcha | turnstile | generic. */
+  /** Machine-readable kind, e.g. cloudflare | hcaptcha | recaptcha | turnstile | slider | access-denied | ip-block. */
   readonly kind?: string
   /** Short human-readable description, e.g. 'Cloudflare "Just a moment" interstitial'. */
   readonly reason?: string
+  /** What to do about it: takeover (human verification), wait, retry, or environment (network refused). */
+  readonly recovery?: 'takeover' | 'wait' | 'retry' | 'environment'
+  /** HTTP status of the main document, when known. */
+  readonly status?: number
 }
 
 /**
@@ -556,7 +740,7 @@ export interface BrowserContentResult {
  */
 export interface BrowserTab {
   /** Stable tab id within the session. */
-  readonly id: string
+  readonly id: import('./handles.ts').BrowserTabWireId
   /** Current URL, or empty for a blank tab. */
   readonly url: string
   /** Page title, if any. */
@@ -579,8 +763,8 @@ export interface BrowserPreviewFrame {
 
 /** One page a carrier holds, whether or not this plugin created it. */
 export interface CarrierPage {
-  /** Stable within one carrier session; used to address the page. */
-  readonly id: string
+  /** Canonical owner/session/tab identity used to address the page. */
+  readonly id: import('./handles.ts').BrowserTabWireId
   readonly url: string
   readonly title?: string
 }
@@ -607,14 +791,44 @@ export type CarrierLossReason = 'shell-exited' | 'panel-unusable'
   readonly url: string
   /** Open in a new tab (parallel). Default false (reuse the active tab). */
   readonly newTab?: boolean
+  /** Caller-declared presentation intent; undefined preserves the legacy visible behavior. */
+  readonly presentation?: 'visible' | 'background'
 }
 
 /**
  * A browser-capable backend. Registered with `ctx.browser.registerBrowserProvider`.
  * `id` is a stable string, unique across the seam.
  */
+/** Capability descriptor a provider reports about the carrier behind its execution port. */
+export interface BrowserCarrierCapabilities {
+  /** Mechanism-level abilities tools may require without naming the carrier. */
+  readonly carrier: CarrierCapabilities
+  /** Machine-readable feature ids this provider can execute through its port. */
+  readonly features: readonly string[]
+  /** Machine-readable limits a caller must not infer away from method existence. */
+  readonly limitations: readonly string[]
+}
+
+/** Session-scoped operation journal boundary shared by carriers and the runtime. */
+export interface BrowserOperationJournal {
+  entries(session: BrowserSessionId): readonly BrowserHistoryEntry[]
+  record(session: BrowserSessionId, action: string, params: Record<string, unknown>, ok: boolean, detail?: { result?: string; error?: string }): BrowserHistoryEntry
+  clear(session: BrowserSessionId): void
+}
+
+/** Read-side projection of the host-owned persistent visited-page history. */
+export interface BrowserVisitedHistoryReader {
+  list(options?: { readonly limit?: number; readonly domain?: string; readonly query?: string; readonly session?: string }): readonly VisitedPage[]
+}
+
 export interface BrowserProvider {
   readonly id: string
+  /** Session operation journal owned outside the carrier implementation. */
+  readonly operationJournal: BrowserOperationJournal
+  /** Physical carrier label for diagnostics when it differs from the implementation id. */
+  readonly carrierName?: string
+  /** Self-reported carrier capabilities: the mechanism contract behind this execution port. */
+  readonly capabilities: BrowserCarrierCapabilities
   /** Cheap local usability check; must not make network calls. */
   available(): boolean
   /**
@@ -634,78 +848,22 @@ export interface BrowserProvider {
    * human can tell which task's page is currently shown.
    */
   open(label?: string): Promise<BrowserSessionId>
+  /** Bind an existing carrier page to this session without navigating or creating a page. */
+  bindPage?(session: BrowserSessionId, pageId: import('./handles.ts').BrowserTabWireId): Promise<void>
   /** Open a URL, optionally in a new tab. Honor `signal` for cancellation. */
   openUrl(session: BrowserSessionId, request: BrowserOpenRequest, signal?: AbortSignal): Promise<void>
   /** List the session's tabs. */
   listTabs(session: BrowserSessionId): Promise<readonly BrowserTab[]>
   /** Switch to a tab by id. Unknown id -> `BROWSER_TAB_UNKNOWN`. */
-  switchTab(session: BrowserSessionId, tabId: string): Promise<void>
+  switchTab(session: BrowserSessionId, tabId: import('./handles.ts').BrowserTabWireId, options?: { readonly user?: boolean }): Promise<void>
   /** Close one tab. Closing the active tab activates the next. */
-  closeTab(session: BrowserSessionId, tabId: string): Promise<void>
+  closeTab(session: BrowserSessionId, tabId: import('./handles.ts').BrowserTabWireId): Promise<void>
   /** Close every tab and reset the session's state. */
   reset(session: BrowserSessionId): Promise<void>
-  /** Navigate the active tab. Honor `signal` for cancellation. */
-  navigate(session: BrowserSessionId, request: BrowserNavigateRequest, signal?: AbortSignal): Promise<void>
   /** Execute JS in the active tab's page context. */
   execute(session: BrowserSessionId, request: BrowserExecuteRequest, signal?: AbortSignal): Promise<BrowserExecuteResult>
-
   /** Execute one fixed browser operation without granting arbitrary page scripting. */
-  pageOperation?(session: BrowserSessionId, request: BrowserPageOperationRequest, signal?: AbortSignal): Promise<BrowserExecuteResult>
-  /** Wait until the page is ready (and optional URL/selector match). Honor `signal` for cancellation. */
-  waitFor(session: BrowserSessionId, request: BrowserWaitRequest, signal?: AbortSignal): Promise<BrowserWaitResult>
-  /** Produce an AI-friendly snapshot of the active tab. */
-  snapshot(session: BrowserSessionId, signal?: AbortSignal): Promise<BrowserSnapshotResult>
-  /** Read the active tab's accessibility tree (semantic, interactive nodes). */
-  a11y(session: BrowserSessionId, request: BrowserA11yRequest, signal?: AbortSignal): Promise<BrowserA11yResult>
-  /** Reload the active tab. Honor `signal` for cancellation. */
-  reload(session: BrowserSessionId, signal?: AbortSignal): Promise<void>
-  /** Check whether a human-verification challenge is blocking the active tab. */
-  detectChallenge(session: BrowserSessionId, signal?: AbortSignal): Promise<BrowserChallenge>
-  /** Fetch page content in a requested format. */
-  content(session: BrowserSessionId, request: BrowserContentRequest, signal?: AbortSignal): Promise<BrowserContentResult>
-  /**
-   * Click at viewport coordinates, or at a located element's center when the
-   * request carries a `target`. Honor `signal` for cancellation.
-   */
-  click(session: BrowserSessionId, request: BrowserClickRequest | { readonly target: BrowserElementTarget }, signal?: AbortSignal): Promise<void>
-  /**
-   * Click several points in order, in one round trip.
-   *
-   * Exists because a canvas page accepts only genuine input: one click per call meant two calls
-   * per cell on a 9x9 board. Stops at the first point that fails rather than pressing through a
-   * page that has moved under it, and reports how far it got.
-   * @param session - the session to click in.
-   * @param request - the points and the interval between them.
-   * @param signal - cancellation between points.
-   */
-  clickSequence(session: BrowserSessionId, request: BrowserClickSequenceRequest, signal?: AbortSignal): Promise<BrowserClickSequenceResult>
-  /**
-   * Type into the focused element, or focus a located element first when the
-   * request carries a `target`. Honor `signal` for cancellation.
-   */
-  type(session: BrowserSessionId, request: BrowserTypeRequest | { readonly target: BrowserElementTarget }, signal?: AbortSignal): Promise<void>
-  /** Set one element's value (native setter + input/change events). */
-  setValue(session: BrowserSessionId, request: BrowserSetValueRequest, signal?: AbortSignal): Promise<BrowserSetValueResult>
-  /** Check or uncheck one checkbox/radio. */
-  check(session: BrowserSessionId, request: BrowserCheckRequest, signal?: AbortSignal): Promise<{ readonly checked: boolean }>
-  /** Select one option of a `<select>`. */
-  selectOption(session: BrowserSessionId, request: BrowserSelectRequest, signal?: AbortSignal): Promise<BrowserSelectResult>
-  /** Clear one input/textarea/contenteditable (or uncheck). */
-  clearField(session: BrowserSessionId, request: BrowserClearRequest, signal?: AbortSignal): Promise<{ readonly cleared: boolean }>
-  /** Read one element's current value (for verification). */
-  getValue(session: BrowserSessionId, request: BrowserGetValueRequest, signal?: AbortSignal): Promise<BrowserGetValueResult>
-  /** Extract structured data from repeated DOM items (static CSS, CSP-safe). */
-  scrape(session: BrowserSessionId, request: BrowserScrapeRequest, signal?: AbortSignal): Promise<BrowserScrapeResult>
-  /** Scroll the active tab. Honor `signal` for cancellation. */
-  scroll(session: BrowserSessionId, request: BrowserScrollRequest, signal?: AbortSignal): Promise<void>
-  /** Go back in the active tab's history. Honor `signal` for cancellation. */
-  back(session: BrowserSessionId, signal?: AbortSignal): Promise<void>
-  /** Go forward in the active tab's history. Honor `signal` for cancellation. */
-  forward(session: BrowserSessionId, signal?: AbortSignal): Promise<void>
-  /** Press one named key (Enter/Tab/arrows/…). Honor `signal` for cancellation. */
-  key(session: BrowserSessionId, request: BrowserKeyRequest, signal?: AbortSignal): Promise<void>
-  /** Fill a form's fields in one batch. Honor `signal` for cancellation. */
-  fillForm(session: BrowserSessionId, request: BrowserFillRequest, signal?: AbortSignal): Promise<BrowserFillResult>
+  pageOperation(session: BrowserSessionId, request: BrowserPageOperationRequest, signal?: AbortSignal): Promise<BrowserExecuteResult>
   /** Capture the current page. Honor `signal` for cancellation. */
   screenshot(session: BrowserSessionId, request?: BrowserScreenshotRequest, signal?: AbortSignal): Promise<BrowserScreenshotResult>
   /**
@@ -731,20 +889,11 @@ export interface BrowserProvider {
    */
   watchableSessions?(): readonly BrowserSessionId[]
   /** Download a URL to a local file. Honor `signal` for cancellation. */
-  download(session: BrowserSessionId, request: BrowserDownloadRequest, signal?: AbortSignal): Promise<{ readonly path: string }>
+  download(session: BrowserSessionId, request: BrowserDownloadRequest, signal?: AbortSignal): Promise<BrowserDownloadResult>
   /** Export the session's cookies (login state). */
   flushAuth(session: BrowserSessionId): Promise<readonly ExportedCookie[]>
   /** Import cookies into the session (restore login state). */
   restoreAuth(session: BrowserSessionId, cookies: readonly ExportedCookie[]): Promise<number>
-  /** Return the session's chronological operation log. */
-  history(session: BrowserSessionId): Promise<readonly BrowserHistoryEntry[]>
-  /**
-   * Persisted visits, newest first: what survives the browser process, so a
-   * human or an Agent can find a page again after the interface was closed.
-   * @param options - result cap and an optional hostname filter.
-   * @returns the retained visits (empty when history is disabled).
-   */
-  visited(options?: { readonly limit?: number; readonly domain?: string }): readonly VisitedPage[]
   /**
    * Optional: whether a session is still live. A session can end outside the
    * tool layer — the human closed the browser window — so a cached id must be
@@ -753,10 +902,10 @@ export interface BrowserProvider {
    * @param session - the session id to test.
    */
   exists?(session: BrowserSessionId): boolean
-  /** Replay one recorded operation by sequence number. */
-  replay(session: BrowserSessionId, seq: number): Promise<void>
-  /** Close the session and destroy its backing surface. Idempotent. */
-  close(session: BrowserSessionId): Promise<void>
+  /** Close the session and destroy its backing surface. Idempotent. `releasePages` asks for
+   *  the conversation's pages to go too — the explicit reset's "close it entirely" — instead
+   *  of leaving that to the session-end setting. */
+  close(session: BrowserSessionId, options?: { readonly releasePages?: boolean }): Promise<void>
 }
 
 /**
@@ -780,7 +929,7 @@ export interface BrowserHistoryEntry {
   /** Monotonic sequence number within the session. */
   readonly seq: number
   /** The operation name. Replayable: navigate | execute | click | type.
-   *  Also recorded (non-replayable): fill | download | flushAuth | restoreAuth. */
+   *  Also recorded (non-replayable): fill | download | flushAuth | restoreAuth | fetch | upload. */
   readonly action: string
   /** The operation's arguments. */
   readonly params: Record<string, unknown>
@@ -803,3 +952,62 @@ export interface BrowserHistoryEntry {
  */
 export class BrowserError extends HarnessError {}
 
+/** What a browser carrier can do for a tool call; tools ask for one capability instead of naming carriers. */
+export interface CarrierCapabilities {
+  /** A live Chrome DevTools Protocol session drives the page. */
+  readonly cdp: boolean
+  readonly liveSnapshot: boolean
+  readonly interaction: boolean
+  readonly screenshot: boolean
+  readonly nativeTabs: boolean
+  readonly backgroundRender: boolean
+  readonly takeover: boolean
+  readonly referenceCapture: boolean
+}
+
+export type CarrierCapability = keyof CarrierCapabilities
+
+/** A CDP-backed page: the plugin browser, an attached system browser or the desktop sidebar. */
+export const CDP_CARRIER_CAPABILITIES: CarrierCapabilities = Object.freeze({
+  cdp: true, liveSnapshot: true, interaction: true, screenshot: true,
+  nativeTabs: true, backgroundRender: true, takeover: true, referenceCapture: true,
+})
+
+/** The Web sidebar's iframe: it can be navigated, nothing else. */
+export const WEB_PANEL_CAPABILITIES: CarrierCapabilities = Object.freeze({
+  cdp: false, liveSnapshot: false, interaction: false, screenshot: false,
+  nativeTabs: false, backgroundRender: false, takeover: false, referenceCapture: false,
+})
+
+/** The connected Web sidebar guest: opaque and non-CDP, but controllable through the trusted command channel. */
+export const WEB_PANEL_AUTOMATION_CAPABILITIES: CarrierCapabilities = Object.freeze({
+  cdp: false, liveSnapshot: true, interaction: true, screenshot: false,
+  nativeTabs: false, backgroundRender: false, takeover: true, referenceCapture: true,
+})
+
+/** Provider-level feature contract for the Web sidebar automation carrier. */
+export const WEB_PANEL_AUTOMATION_PROVIDER_CAPABILITIES: BrowserCarrierCapabilities = Object.freeze({
+  carrier: WEB_PANEL_AUTOMATION_CAPABILITIES,
+  features: Object.freeze(['browser.navigate', 'browser.observe', 'browser.interaction', 'browser.execute', 'browser.session', 'reference.capture']),
+  limitations: Object.freeze(['no-cdp', 'synthetic-dom-input-not-trusted-input', 'no-screenshot', 'no-native-tabs', 'no-downloads', 'no-cookie-export']),
+})
+
+/** A tool needed a capability the current carrier lacks. */
+export class CarrierCapabilityError extends BrowserError {
+  readonly capability: CarrierCapability
+  constructor(capability: CarrierCapability, message: string) {
+    super(message, 'BROWSER_CARRIER_CAPABILITY_UNAVAILABLE')
+    this.name = 'CarrierCapabilityError'
+    this.capability = capability
+  }
+}
+
+/**
+ * Refuse an operation the carrier cannot perform.
+ * @param capabilities - the current carrier's capabilities.
+ * @param required - the one capability the operation needs.
+ * @param guidance - the refusal the model sees: what is missing and which carrier to switch to.
+ */
+export function assertCapability(capabilities: CarrierCapabilities, required: CarrierCapability, guidance: string): void {
+  if (!capabilities[required]) throw new CarrierCapabilityError(required, guidance)
+}

@@ -1,59 +1,137 @@
+import { referenceCaptureMessages, referenceCaptureErrors } from '../../assets/browser-messages.mjs'
+import { BROWSER_PROFILE_DIR, SETTINGS_ROUTE, CREDENTIALS_ROUTE, COOKIE_STATUS_ROUTE, EXTENSION_INSTALL_ROUTE, BRIDGE_ACTION_ROUTE } from '../../assets/browser-policy.mjs'
 /**
  * Electron browser provider plugin entry: registers the Electron-backed
  * `BrowserProvider` with `ctx.browser`. The provider needs a view host (real
  * Electron `WebContentsView` objects). When a desktop shell supplies
  * `ctx.electronViewHost`, that host is used (embedded, human-machine shared
- * view). Otherwise the plugin self-hosts: it spawns its own Electron child
- * (`host-main.js`) and drives it over a local TCP JSON-RPC socket, so
- * installing the plugin is enough for `dsh_browser_*` tools to work on any
- * surface.
+ * view). Otherwise it requires a reconnectable sidebar carrier, or an
+ * explicitly selected installed browser / standalone Electron window.
  * @module dsh-browser/browser-electron
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
+import { accessSync, constants, statSync } from 'node:fs'
 import z from '@deepseek-ai/schemastery'
-import type { BrowserRuntime } from '../browser/runtime.js'
-import { ElectronBrowserProvider } from './provider.js'
-import { provisionElectronInBackground, provisionSnapshot, hasElectronRuntime } from './electron-provision.js'
-import type { ElectronBrowserViewHost } from './provider.js'
-import type { CarrierLossReason } from '../browser/types.js'
+import type { BrowserRuntime } from '../browser/runtime.ts'
+import { ElectronBrowserProvider } from './provider.ts'
+import { provisionElectronInBackground, provisionSnapshot, hasElectronRuntime } from './electron-provision.ts'
+import { RemoteElectronViewHost, defaultHostMainPath } from './remote-host.ts'
+import type { ElectronBrowserProviderConfig, ElectronBrowserViewHost } from './provider.ts'
+import type { CarrierLossReason } from '../browser/types.ts'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, renameSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, renameSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { dshHome } from './paths.js'
+import { dshHome } from '../host/paths.ts'
+import { openCredentialVault } from '../host/credential-vault.ts'
+import { HistoryStore } from '../host/history-store.ts'
+import { SessionOperationJournal } from '../browser/session-journal.ts'
 import { setTimeout as wait } from 'node:timers/promises'
-import { defaultHostMainPath, RemoteElectronViewHost } from './remote-host.js'
-import { DesktopBridgeViewHost } from './desktop-bridge-host.js'
-import { SidebarOnlyHost } from './sidebar-only-host.js'
-import { detectBrowser, searchSummary, SystemBrowserViewHost } from './system-browser.js'
-import { claimEphemeralProfile, ephemeralProfileName, sweepAbandonedEphemeralProfiles } from './ephemeral-profile.js'
-import { MissingSystemBrowserHost } from './missing-system-browser.js'
-import { SettingsStore, settingsPath } from './settings-store.js'
-import { sameOrigin } from './settings-route.js'
-import { authenticatedRoute, isDirectLoopback, type BrowserConnection, type BrowserHttpHandler } from './authenticated-route.js'
-import { handleBridgeStatus, handlePreviewFrame, handlePreviewSessions, BRIDGE_STATUS_ROUTE, PREVIEW_ROUTE, PREVIEW_SESSIONS_ROUTE } from './preview-route.js'
-import { findDesktopInstall, readBridgeStatus } from './bridge-status.js'
-import { readBridgeEndpoint } from './bridge-endpoint.js'
-import { runBridgeAction } from './bridge-install.js'
-import { prepareBridgeMaintenance } from './bridge-maintenance.js'
-import { commitAutomaticMaintenance, readAutomaticMaintenance, startAutomaticMaintenance } from './automatic-maintenance.js'
-import { AUTOMATIC_MAINTENANCE_ROUTE, createAutomaticMaintenanceHandler } from './maintenance-route.js'
-import { runWithManualBridgePreference } from './bridge-auto.js'
-import { replyJson, writeJsonText } from './json-reply.js'
-import { readJsonBody, readTextBody } from './http-body.js'
-import { readRuntimeStatus } from './runtime-status.js'
-import { handleRuntimeProvision, handleRuntimeStatus, RUNTIME_PROVISION_ROUTE, RUNTIME_STATUS_ROUTE } from './runtime-route.js'
+import { DesktopBridgeViewHost } from './desktop-bridge-host.ts'
+import { SidebarOnlyHost } from './sidebar-only-host.ts'
+import { ExtensionBrowserViewHost, extensionInstallHelp } from './extension-browser.ts'
+import { PreferredBrowserViewHost } from './preferred-browser.ts'
+import { nativeRegistration, installExtension, registrationStatus, probeExtension } from './extension-setup.ts'
+import { registerCarrierTakeover } from '../browser/takeover-target.ts'
+import { detectBrowser, searchSummary, SystemBrowserViewHost } from './system-browser.ts'
+import { browserExecutionSurface, oneShotHeadlessCli } from './execution-scene.ts'
+import { claimEphemeralProfile, ephemeralProfileName, sweepAbandonedEphemeralProfiles } from './ephemeral-profile.ts'
+import { MissingSystemBrowserHost } from './missing-system-browser.ts'
+import { SettingsStore, settingsPath } from '../host/settings-store.ts'
+import { sameOrigin } from '../host/origin-admission.ts'
+import { authenticatedRoute, pairedRoute, isDirectLoopback, type BrowserConnection, type BrowserPairingConnection, type BrowserHttpHandler } from '../host/authenticated-route.ts'
+import { WebPanelAutomationHub } from '../host/web-panel-automation.ts'
+import { WebPanelProvider } from '../host/web-panel-provider.ts'
+import { GUEST_ROUTE, handleGuest } from '../host/guest-route.ts'
+import { resolveSessionHandle, sessionWireId, type BrowserTabWireId } from '../browser/handles.ts'
+import { handleBridgeStatus, handlePreviewFrame, handlePreviewSessions, BRIDGE_STATUS_ROUTE, PREVIEW_ROUTE, PREVIEW_SESSIONS_ROUTE } from './preview-route.ts'
+import { detectDesktopShell, findDesktopInstall, readBridgeStatus } from './bridge-status.ts'
+import { publishTauriDesktopMain, runningTauriRuntime } from './tauri-host.ts'
+import { readHostExtensionStatus } from './profile-extension.ts'
+import { readBridgeEndpoint } from './bridge-endpoint.ts'
+import { runBridgeAction } from './bridge-install.ts'
+import { prepareBridgeMaintenance } from './bridge-maintenance.ts'
+import { maintenanceRetryable, readAutomaticMaintenance } from './automatic-maintenance.ts'
+import { AUTOMATIC_MAINTENANCE_ROUTE, automaticMaintenanceRouteDeps, createAutomaticMaintenanceHandler } from './maintenance-route.ts'
+import { HOST_PATCH_ROUTE, createHostPatchMaintenance, servedClientModules, servedSidebarPackage } from './host-patch-maintenance.ts'
+import { planMaintenance } from './maintenance-orchestrator.ts'
+import { hostProfile } from '../compat/host-profile.ts'
+import { runWithManualBridgePreference } from './bridge-auto.ts'
+import { replyJson, writeJsonText } from '../host/json-reply.ts'
+import { readJsonBody, readTextBody } from '../host/http-body.ts'
+import { readRuntimeStatus } from './runtime-status.ts'
+import { handleCredentialsRequest } from './credential-vault-route.ts'
+import { handleCookieStatusRequest } from './cookie-status-route.ts'
+
+import { installReferenceRoutes } from './entry-reference-routes.ts'
+import { installSurfaceCoordinationRoutes, installWebPanelAutomationRoute } from './entry-surface-routes.ts'
+import { createPanelReferenceService } from './entry-reference-service.ts'
+import { watchCarrierSettingsFile } from './entry-settings-watch.ts'
+import { installReferenceCapture } from './entry-reference-capture.ts'
+import { adoptLegacyProfileRoot, authenticated, installSettingsRoute, paired } from './entry-settings-routes.ts'
+import type { PreviewBrowser, WebServerHost } from './entry-settings-routes.ts'
+import {
+  carrierHistory,
+  carrierSettingsKey,
+  isPreferredCarrier,
+  OPEN_REQUEST_TTL_MS,
+  PLUGIN_VERSION,
+  readSessionId,
+  readSurfaceForRoute,
+} from './entry-support.ts'
+import { CARRIER_REFRESH_MIN_INTERVAL_MS, handleRuntimeProvision, handleRuntimeStatus, kickStatusRefresh, RUNTIME_PROVISION_ROUTE, RUNTIME_STATUS_ROUTE } from './runtime-route.ts'
+import { COMPAT_REPORT_ROUTE, handleCompatReport } from './compat-route.ts'
+import { AUDIT_ROUTE, handleAudit } from './audit-route.ts'
+import { PersistentAuditStore } from './persistent-audit.ts'
+import { buildTelemetrySnapshot, sharedTelemetryStore } from './telemetry-store.ts'
+import { recordTelemetryReceipt } from './telemetry-auto-upload.ts'
+import { registerTelemetrySummaryProvider } from '../browser/telemetry-link.ts'
+import { browserInvocations } from '../browser/invocation.ts'
+import { browserAudit } from '../browser/audit.ts'
+import { collectCompatibilityFacts } from '../compat/collect-facts.ts'
+import { registerCompatibilityHostProbes } from '../compat/host-probes.ts'
+import { electronCompatibilityHostProbes } from './compatibility-probes.ts'
+import { SettingsExecutionAuthority } from '../compat/execution-authority.ts'
+import { compatibilityHashReader, notifyCompatibilityFactsChanged } from '../compat/tool-runtime.ts'
+import { createShortcutRouteHandlers, SHORTCUT_ADD_ROUTE, SHORTCUT_REMOVE_ROUTE, SHORTCUTS_ROUTE } from './shortcuts-route.ts'
+import { createShortcutStore, type ShortcutSettings } from '../host/startpage-shortcuts.ts'
+import { createReferenceService, setReferenceCaptureActionHandler } from '../browser-reference/service.ts'
+import { WEB_SOURCE_ROUTE } from '../reference-source.ts'
+import { createDeliveryQueue, resolveReferenceOwner, type DeliveryQueue } from '../browser-reference/delivery.ts'
+import type { BrowserReference, BrowserReferenceCarrier } from '../browser-reference/types.ts'
+import {
+  createReferenceRouteHandlers,
+  REFERENCE_CAPTURE_ROUTE,
+  REFERENCE_EXPORT_ROUTE,
+  REFERENCE_GET_ROUTE,
+  REFERENCE_IMPORT_ROUTE,
+  REFERENCE_INSERT_ROUTE,
+  REFERENCE_LIST_ROUTE,
+  REFERENCE_REVEAL_ROUTE,
+  REFERENCE_DELIVERIES_ROUTE,
+  REFERENCE_DELIVERY_ACK_ROUTE,
+  REFERENCE_DELIVERY_REMOVE_ROUTE,
+  REFERENCE_ASSET_ROUTE,
+  CLIENT_VERSION_ROUTE,
+  REFERENCE_STATUS_ROUTE,
+} from '../browser-reference/reference-route.ts'
+
+/** Where the Web sidebar asks "what was just opened?". */
+
+export { adoptLegacyProfileRoot } from './entry-settings-routes.ts'
 
 export {
   ELECTRON_BROWSER_PROVIDER_ID,
   ElectronBrowserProvider,
-} from './provider.js'
-export type { ElectronBrowserViewHost, ElectronViewHandle } from './provider.js'
-export { RemoteElectronViewHost, defaultHostMainPath } from './remote-host.js'
+} from './provider.ts'
+export type { ElectronBrowserViewHost, ElectronViewHandle } from './provider.ts'
 
 /** Cordis plugin name used by loader diagnostics. */
+
 export const name = 'browser-electron'
 
 /** The browser seam this provider registers into. */
@@ -61,7 +139,7 @@ export const inject = ['browser']
 
 /** Plugin config: an optional externally-supplied view host. */
 export interface Config {
-  /** View host supplied by a desktop shell; absent -> self-host. */
+  /** View host supplied by a desktop shell; absent -> discover the sidebar. */
   readonly viewHost?: ElectronBrowserViewHost
   /** Allow navigation only to HTTP(S) URLs. Default true. */
   readonly httpOnly?: boolean
@@ -86,38 +164,18 @@ export const Config: z<Config> = z.object({
   contentMaxChars: z.number(),
 })
 
-/**
- * This process's session id, read the way DSH's own desktop host reads it.
- *
- * `dsh-desktop-host/lib/index.js` does `ctx.get('agents')` then `agents.list()`, and uses
- * `agent.id` directly as a sessionId. One conversation per process, so the list holds this one.
- *
- * Returns undefined rather than throwing when the service is absent — an older host, or a
- * non-desktop composition. The caller falls back to a random id, which is what the bridge used
- * before and is safe: it only means "this process", not "this conversation".
- *
- * @param ctx - the plugin context.
- * @returns the session id, or undefined when it cannot be read.
- */
-function readSessionId(ctx: unknown): string | undefined {
-  try {
-    const surface = ctx as { get?: (name: string) => unknown }
-    if (typeof surface.get !== 'function') return undefined
-    const agents = surface.get('agents') as { list?: () => unknown } | undefined
-    const list = typeof agents?.list === 'function' ? agents.list() : undefined
-    if (!Array.isArray(list) || list.length === 0) return undefined
-    const first = list[0] as { id?: unknown } | undefined
-    return typeof first?.id === 'string' && first.id !== '' ? first.id : undefined
-  } catch {
-    return undefined
-  }
-}
-
 /** Register the Electron browser provider with `ctx.browser`. */
 export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config): void {
+  // Composition wiring: compat owns the probe questions, this Electron line owns the machine
+  // implementations. Tool and report code never import those implementation modules directly.
+  ctx.effect(() => registerCompatibilityHostProbes(electronCompatibilityHostProbes()), 'dsh-builtin-browser: compatibility host probes')
+  notifyCompatibilityFactsChanged()
+  if (runningTauriRuntime() !== undefined) {
+    try { publishTauriDesktopMain() } catch (error) { ctx.logger?.warn?.(`dsh-builtin-browser: cannot name the sidebar bridge to DSH Tauri: ${String(error)}`) }
+  }
   // Which session is this process serving?
   //
-  // The desktop shell keeps ONE sidebar per conversation — measured: two `[class*=_tabStrip]`
+  // The desktop shell keeps ONE sidebar per conversation — measured: two sidebar tab-strip
   // containers sat in the DOM at once, each carrying its own session id on the React fiber, and
   // the invisible one's webview was unloaded. So the bridge CAN tell which sidebar belongs to
   // whom; what it lacked was the other half, this process's own identity. Without it, the bridge
@@ -134,114 +192,187 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
   // discarded value (a mistyped channel, most of all) is reported instead of being silently
   // replaced by the default — "my setting did nothing" and "I misspelled it" must not look alike.
   const settings = new SettingsStore(undefined, message => ctx.logger?.warn?.(message))
+  const persistentAudit = new PersistentAuditStore()
+  persistentAudit.updateLimits(settings.get().audit)
+  const telemetry = sharedTelemetryStore()
+  ctx.effect(() => registerTelemetrySummaryProvider(() => buildTelemetrySnapshot(7, telemetry, settings.get().telemetry.enabled)), 'dsh-builtin-browser: telemetry summary')
+  browserInvocations.setPersistence(receipt => {
+    const current = settings.get()
+    recordTelemetryReceipt(receipt, current, telemetry)
+    const audit = current.audit
+    if (!audit.persist || !browserAudit.isEnabled()) return
+    persistentAudit.updateLimits(audit)
+    persistentAudit.append(receipt)
+    persistentAudit.prune()
+  })
+  const capabilityHash = compatibilityHashReader()
+  ctx.effect(() => () => capabilityHash.dispose(), 'dsh-builtin-browser: compatibility capability hash')
+  const execution = new SettingsExecutionAuthority({ settings: () => settings.get(), capabilityHash: capabilityHash.read })
 
-  const providerConfig = {
+  // One process-local hub joins tool calls to the trusted Web client and its sandboxed sidebar guest.
+  const webPanelAutomation = new WebPanelAutomationHub()
+  ctx.effect(() => () => webPanelAutomation.dispose(), 'dsh-builtin-browser: web sidebar automation hub')
+
+  /**
+   * The provider currently serving `ctx.browser`, kept for diagnostics only.
+   *
+   * `referenceStatus` answers "why is there no selection bar on this page" with the
+   * conversation id this process believes it serves and what its last sidebar scan
+   * saw. A stale entry after a carrier swap is harmless: the status route only reads.
+   */
+  let referenceProvider: ElectronBrowserProvider | undefined
+  const trackProvider = (provider: ElectronBrowserProvider): ElectronBrowserProvider => {
+    // A carrier swap builds a NEW provider; the previous one's pump would keep
+    // ticking against a view host that no longer serves anything, and its user
+    // action listeners would duplicate every capture. Retire it completely.
+    if (referenceProvider !== undefined && referenceProvider !== provider) referenceProvider.dispose()
+    referenceProvider = provider
+    return provider
+  }
+  const visitedHistory = new HistoryStore()
+  ctx.browser.registerVisitedHistory(visitedHistory)
+  const providerConfig: ElectronBrowserProviderConfig = {
+    // The conversation this process serves: the sidebar reference entry finds its
+    // page through this id (see `adoptSidebarPageForReference`).
+    referenceLabel: () => readSessionId(ctx),
     httpOnly: config.httpOnly,
     downloadDir: config.downloadDir,
     snapshotMaxElements: config.snapshotMaxElements,
     contentMaxChars: config.contentMaxChars,
-    settings: () => settings.get(),
+    execution,
+    visitedHistory,
+    credentialReader: async (credentialId, origin, keyProtection) => {
+      const vault = await openCredentialVault(undefined, undefined, { keyProtection })
+      return await vault.use(credentialId, origin)
+    },
   }
 
-  // A host supplied by the composition (the desktop shell's own seam) wins and is
-  // synchronous, so registration stays synchronous on that path.
-  if (config.viewHost !== undefined) {
-    const external = ctx.browser.registerBrowserProvider(new ElectronBrowserProvider(config.viewHost as ElectronBrowserViewHost, providerConfig))
-    ctx.effect(() => () => { external() })
-    // The composition supplied the carrier, so `browser.channel` is not ours to honour on this
-    // surface. Saying so is the difference between a setting that cannot apply and a setting that
-    // appears not to have worked — the second is what sends people looking for a bug elsewhere.
-    const asked = settings.get().browser.channel
-    if (asked !== 'sidebar' && asked !== 'bundled') {
-      ctx.logger?.warn?.(
-        `dsh-builtin-browser: browser.channel is "${asked}", but this surface's carrier was `
-        + 'supplied by its composition (the desktop shell), which outranks the setting. Set it to '
-        + '"sidebar" to record the intent, or run on a surface that picks its own carrier.',
-      )
-    }
-    return
-  }
-
-  // Explicit sidebar selection stays on the desktop's carrier, including while its bridge
-  // reconnects. Other choices can use the independently hosted browser when appropriate.
-  const selfHosted = new RemoteElectronViewHost(defaultHostMainPath())
-  // The self-hosted carrier is the only one that needs Electron, and it is prepared HERE, lazily,
-  // rather than during package installation (issue #41: a `postinstall` download made a default
-  // pnpm 11 profile refuse the install outright, and a failed fetch failed the install too).
-  //
-  // Non-fatal by construction: this never rejects, never blocks a tool call, and its failure leaves
-  // the sidebar / Chrome / Edge carriers untouched. Only the two channels that can use the bundled
-  // runtime are worth the download; an explicit chrome/edge choice is not.
-  const wantedChannel = settings.get().browser.channel
-  if (wantedChannel === 'bundled' || wantedChannel === 'auto') {
-    void provisionElectronInBackground(message => ctx.logger?.info?.(`dsh-builtin-browser: ${message}`))
-  }
-  const requiredSidebar = (): SidebarOnlyHost => new SidebarOnlyHost(async () => {
-    for (const pause of [0, 1_000, 3_000, 8_000]) {
-      if (pause > 0) await wait(pause)
-      const sidebar = await DesktopBridgeViewHost.discover(sessionId, () => settings.get().ui.quiet)
-      if (sidebar !== undefined) return sidebar
-      if (DesktopBridgeViewHost.refusedIframePanel()) break
-    }
-    throw new Error('dsh-builtin-browser: the selected DSH sidebar is not connected. Check or repair the desktop bridge in Browser settings, then retry the same operation.')
+  const createProvider = (host: ElectronBrowserViewHost): ElectronBrowserProvider => new ElectronBrowserProvider(host, {
+    ...providerConfig,
+    operationJournal: new SessionOperationJournal(),
   })
-  const initialHost = wantedChannel === 'sidebar' ? requiredSidebar() : selfHosted
-  let unregister = ctx.browser.registerBrowserProvider(new ElectronBrowserProvider(initialHost, providerConfig))
+
+  let panelOpening: Promise<{ host: DesktopBridgeViewHost; provider: ElectronBrowserProvider } | undefined> | undefined
+  let panelsDisposed = false
+  const retirePanel = (panel: { host: DesktopBridgeViewHost; provider: ElectronBrowserProvider }, lost = false): void => {
+    panel.provider.dispose()
+    void Promise.allSettled(panel.provider.watchableSessions().map(id => panel.provider.close(id)))
+      .finally(() => {
+        if (lost) setImmediate(() => { panel.host.dispose() })
+        else panel.host.dispose()
+      })
+  }
+  const webPanelProvider = process.versions.electron === undefined && runningTauriRuntime() === undefined
+    ? new WebPanelProvider(webPanelAutomation, { snapshotMaxElements: config.snapshotMaxElements })
+    : undefined
+  const unregisterPanel = ctx.browser.registerPanelProvider(async () => {
+    const selected = settings.get().browser
+    if ((selected.channel === 'edge' || selected.channel === 'chrome') && selected.systemProfile === 'user') {
+      if (!isPreferredCarrier(adoptedCarrier) || !referenceProvider) throw new Error('Selected personal-browser carrier is unavailable; no sidebar fallback.')
+      return referenceProvider
+    }
+    if (webPanelProvider !== undefined) return webPanelProvider
+    if (panelOpening === undefined) {
+      const opening = (async () => {
+        const host = await DesktopBridgeViewHost.discover(sessionId, () => execution.live().preferences.ui.quiet)
+        if (host === undefined) return undefined
+        if (panelsDisposed) { host.dispose(); return undefined }
+        const provider = createProvider(host)
+        const panel = { host, provider }
+        host.onLost(() => {
+          if (panelOpening === opening) panelOpening = undefined
+          retirePanel(panel, true)
+        })
+        return panel
+      })()
+      panelOpening = opening
+    }
+    try {
+      const panel = await panelOpening
+      if (panel === undefined) panelOpening = undefined
+      return panel?.provider
+    } catch (error) {
+      panelOpening = undefined
+      throw error
+    }
+  })
+  ctx.effect(() => () => {
+    panelsDisposed = true
+    unregisterPanel()
+    void panelOpening?.then(panel => {
+      if (panel === undefined) return
+      retirePanel(panel)
+    }).catch(() => {})
+  })
+
+  const reportCarrierLoss = (reason: CarrierLossReason): void => {
+    const detail = reason === 'shell-exited'
+      ? 'the desktop shell backed the sidebar browser and has exited'
+      : 'the desktop shell is running, but its sidebar browser panel cannot be driven'
+    ctx.logger?.warn?.(`dsh-builtin-browser: ${detail} (${reason}); the next operation requires the DSH sidebar. No standalone fallback will be opened.`)
+  }
+  const requiredSidebar = (): SidebarOnlyHost => {
+    const host = new SidebarOnlyHost(async signal => {
+      for (const pause of [0, 1_000, 3_000, 8_000]) {
+        signal.throwIfAborted()
+        if (pause > 0) await wait(pause, undefined, { signal })
+        const sidebar = await DesktopBridgeViewHost.discover(sessionId, () => execution.live().preferences.ui.quiet)
+        if (sidebar !== undefined) return sidebar
+        if (DesktopBridgeViewHost.refusedIframePanel()) break
+      }
+      const detail = DesktopBridgeViewHost.refusedIframePanel()
+        ? 'the DSH sidebar is an iframe and cannot support CDP tools'
+        : 'no controllable DSH sidebar is available'
+      // An interrupted maintenance job is the likeliest cause of a missing bridge; name the
+      // retry instead of leaving the agent (and the user reading the transcript) guessing.
+      const job = readAutomaticMaintenance()
+      const retryHint = maintenanceRetryable(job)
+        ? ` Bridge maintenance ${job?.phase === 'cancelled' ? 'was cancelled' : 'did not finish'} before the bridge was applied; retry it from Settings → Browser.`
+        : ''
+      throw Object.assign(new Error(`dsh-builtin-browser: ${detail}. Use a host-provided sidebar/webview carrier or install the DSH native-view host patch, then retry.${retryHint} The Web panel supports manual browsing, not CDP tools. No standalone browser will be opened.`), { code: 'BROWSER_NATIVE_SURFACE_UNAVAILABLE' })
+    })
+    host.onLost(reportCarrierLoss)
+    return host
+  }
+  const initialHost = requiredSidebar()
+  let unregister = ctx.browser.registerBrowserProvider(trackProvider(createProvider(initialHost)))
   let disposed = false
   let carrierChoice = 0
-  let discovery: AbortController | undefined
   /** The carrier an `adopt` installed, so a later choice can release it. */
-  let adoptedCarrier: ElectronBrowserViewHost | undefined = initialHost === selfHosted ? undefined : initialHost
+  let adoptedCarrier: ElectronBrowserViewHost | undefined = initialHost
+  let unregisterTakeover = (): void => {}
 
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     disposed = true
+    unregisterTakeover()
     carrierChoice += 1
-    discovery?.abort()
     unregister()
-    adoptedCarrier?.dispose?.()
-    selfHosted.dispose()
+    // The reference pump is a real interval, not a one-shot: `unref` alone lets
+    // the process exit but leaves the tick running inside a live plugin, so it
+    // must stop with the provider it belongs to. Retiring also silences its
+    // user-action listeners, which the view host never unsubscribes.
+    referenceProvider?.dispose()
+    if (adoptedCarrier !== config.viewHost) await adoptedCarrier?.dispose?.()
   })
 
   /**
-   * Put the self-hosted browser back after an adopted carrier reports that it is gone.
-   *
-   * This is the half the startup retries never covered: a bridge that was alive at apply time and
-   * exited later left every subsequent call dialling a port nobody owns, because the swap happened
-   * once and only in one direction. Reaching here means the carrier cannot serve anything more, so
-   * the choice made at startup is no longer a choice — the alternative to falling back is a browser
-   * surface that does nothing until DSH is restarted.
-   *
-   * Two failures arrive here and the message must distinguish them. The first draft announced an
-   * exiting shell unconditionally, so a fallback caused by an undrivable sidebar panel told the
-   * user their desktop shell had exited while it was running normally.
+   * Require the sidebar after a borrowed carrier is lost; never launch a fallback window.
    * @param adopted - the carrier that reported the loss, disposed once its replacement is in place.
    * @param reason - which failure this was; see {@link CarrierLossReason}.
    */
-  const restoreSelfHosted = (adopted: ElectronBrowserViewHost, reason: CarrierLossReason): void => {
+  const restoreSidebar = (adopted: ElectronBrowserViewHost, reason: CarrierLossReason): void => {
     // A replaced carrier may finish an outstanding request after the new choice is installed.
     if (disposed || adoptedCarrier !== adopted) return
     try {
-      const sidebarSelected = settings.get().browser.channel === 'sidebar'
-      const restored = sidebarSelected ? requiredSidebar() : new RemoteElectronViewHost(defaultHostMainPath())
+      const restored = requiredSidebar()
       unregister()
-      unregister = ctx.browser.registerBrowserProvider(new ElectronBrowserProvider(restored, providerConfig))
+      unregister = ctx.browser.registerBrowserProvider(trackProvider(createProvider(restored)))
       adoptedCarrier = restored
-      ctx.logger?.warn?.(
-        sidebarSelected
-          ? 'dsh-builtin-browser: the selected DSH sidebar connection was lost; the next operation will reconnect to the sidebar.'
-          : reason === 'shell-exited'
-          ? 'dsh-builtin-browser: the desktop shell backed the sidebar browser and has exited, so the '
-            + 'browser this plugin hosts itself takes over. Pages from the sidebar are gone with it; '
-            + 'open the page again.'
-          : 'dsh-builtin-browser: this desktop shell renders the sidebar browser panel in a way that '
-            + 'cannot be driven (no webContents, so no CDP endpoint), so the browser this plugin hosts '
-            + 'itself takes over. The shell is still running and nothing else is affected; the page '
-            + 'opens in this plugin\'s own window. Set browser.channel to another value to silence this.',
-      )
+      reportCarrierLoss(reason)
     } catch (error) {
       // Nothing better is available: the adopted carrier is gone and a provider that throws is
       // worse than one that explains.
-      ctx.logger?.warn?.(`dsh-builtin-browser: could not fall back to the self-hosted browser: ${String(error)}`)
+      ctx.logger?.warn?.(`dsh-builtin-browser: could not restore the sidebar carrier: ${String(error)}`)
     } finally {
       // Disposed on a LATER turn of the event loop, deliberately.
       //
@@ -274,19 +405,50 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
     // is right against two carriers racing in, and exactly wrong for a user changing the setting:
     // `chooseCarrier` runs again on purpose, and a refusal here is indistinguishable from the
     // write having done nothing. The previous carrier is now released by the replacement instead.
+    carrierHistory.push({ reason: note, at: Date.now() })
+    if (carrierHistory.length > 8) carrierHistory.shift()
     const previous = adoptedCarrier
     try {
       unregister()
-      unregister = ctx.browser.registerBrowserProvider(new ElectronBrowserProvider(host, providerConfig))
-      selfHosted.dispose()
+      unregister = ctx.browser.registerBrowserProvider(trackProvider(createProvider(host)))
       adoptedCarrier = host
+      unregisterTakeover()
+      if (isPreferredCarrier(host)) {
+        const provider = referenceProvider!
+        unregisterTakeover = registerCarrierTakeover(ctx.browser, owner => provider.takeoverTargets(owner).map(target => ({
+          ...target, connected: () => adoptedCarrier === host && host.connectedView(target.tabId),
+        })))
+        void host.refreshStatus()
+      } else if (host instanceof SystemBrowserViewHost) {
+        const provider = referenceProvider!
+        unregisterTakeover = registerCarrierTakeover(ctx.browser, owner => provider.takeoverTargets(owner).map(target => ({
+          ...target, connected: () => adoptedCarrier === host && host.connectedView(target.tabId),
+          // A headless session is alive but has no window to hand over. Saying why beats falling back:
+          // a silent sidebar tab made the person act on an unrelated page (issue #103), and a bare
+          // "no target" made the caller retry a takeover that cannot succeed (issue #115).
+          unavailableReason: () => adoptedCarrier === host && host.headlessView(target.tabId)
+            ? 'Browser takeover needs a visible window, but this Chrome/Edge session is running headless. Do not retry takeover here: use browser-outside public fetch, site APIs, search/archive/reader copies, or other fallback evidence and report the block. In an interactive deployment, launch with a window (browser.headless = windowed).'
+            : undefined,
+        })), { exclusive: false })
+      } else if (host instanceof RemoteElectronViewHost) {
+        const provider = referenceProvider!
+        unregisterTakeover = registerCarrierTakeover(ctx.browser, owner => provider.takeoverTargets(owner).map(target => ({
+          ...target,
+          connected: () => adoptedCarrier === host && host.available(),
+          reveal: async () => {
+            await provider.switchTab(target.session, target.tabId as BrowserTabWireId, { user: true }).catch(() => {})
+            host.showView({ id: target.tabId, sendCommand: async () => ({}) }, owner, { quiet: false })
+            return true
+          },
+        })), { exclusive: false })
+      }
       ctx.logger?.info?.(`dsh-builtin-browser: ${note}`)
       // A borrowed carrier can lose the process behind it, and this is the only notification that
       // will ever arrive. Registering AFTER the swap succeeded means a listener can never fire
       // against a provider that was never installed.
-      if (!(host instanceof SidebarOnlyHost)) host.onLost?.(reason => { restoreSelfHosted(host, reason) })
+      if (!(host instanceof SidebarOnlyHost)) host.onLost?.(reason => { restoreSidebar(host, reason) })
       // Released AFTER the replacement is installed, so the surface is never without a provider.
-      if (previous !== undefined && previous !== host) {
+      if (previous !== undefined && previous !== host && previous !== config.viewHost) {
         try { previous.dispose?.() } catch { /* the replacement is already serving */ }
       }
     } catch (error) {
@@ -295,6 +457,10 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
       // process, and dropping it on the floor is how a failed upgrade becomes a leak that only
       // shows up as a stray Electron in the task manager.
       try { host.dispose?.() } catch { /* the fallback below matters more than this */ }
+      if (isPreferredCarrier(host)) {
+        ctx.logger?.warn?.(`dsh-builtin-browser: could not adopt the selected personal-browser extension (${String(error)}); no profile fallback`)
+        return
+      }
       // The fallback registration gets its own guard, because THIS is the path taken when the
       // context is already gone — and then `ctx.browser` throws `cannot get required service
       // "browser" in inactive context`. Unguarded, that second throw escaped the async retry
@@ -302,8 +468,8 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
       // exit code 1: a failed upgrade, which should only ever cost a warning, took the whole
       // session down instead. Observed 2026-10-05 (crash-…-host.log, phase: running).
       try {
-        const fallback = settings.get().browser.channel === 'sidebar' ? requiredSidebar() : new RemoteElectronViewHost(defaultHostMainPath())
-        unregister = ctx.browser.registerBrowserProvider(new ElectronBrowserProvider(fallback, providerConfig))
+        const fallback = requiredSidebar()
+        unregister = ctx.browser.registerBrowserProvider(trackProvider(createProvider(fallback)))
         adoptedCarrier = fallback
         if (previous !== undefined && previous !== host) {
           try { previous.dispose?.() } catch { /* fallback is already serving */ }
@@ -327,13 +493,11 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
    * nothing. Re-entrant by design — changing the channel means replacing the carrier, which is
    * exactly what a second call does.
    */
+  let chosenSettingsKey = ''
   const chooseCarrier = (): void => {
   if (disposed) return
+  chosenSettingsKey = carrierSettingsKey(settings.get())
   const choice = ++carrierChoice
-  discovery?.abort()
-  const controller = new AbortController()
-  discovery = controller
-  const { signal } = controller
   // A browser the user explicitly asked for outranks every automatic choice: the
   // whole point of the setting is that they know which browser they want. It is
   // launched with a plugin-owned profile, so their own windows are untouched.
@@ -342,38 +506,70 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
   // launches when a command actually needs a page, so merely running DSH never
   // spawns a browser window. (An earlier version launched it here, which meant a
   // browser appeared the moment the plugin loaded — reported and fixed.)
-  const channel = settings.get().browser.channel
+  const configuredChannel = settings.get().browser.channel
+  // A positively unattended execution surface has no sidebar at all. Keeping the interactive
+  // default there makes surface:"builtin" resolve to a carrier that can never exist. Automatic fallback may use
+  // an installed browser, but must not download Electron: an unrequested runtime is too large a side
+  // effect for a CLI that may never open a page, and Electron's GUI mode is not a headless carrier.
+  let webServerPresent = false
+  try { webServerPresent = (ctx as unknown as { get?: (name: string) => unknown }).get?.('webServer') !== undefined } catch { webServerPresent = false }
+  const executionSurface = browserExecutionSurface({
+    headlessCli: oneShotHeadlessCli(),
+    interactiveSurface: config.viewHost !== undefined || webServerPresent,
+  })
+  const headlessDefaultCarrier = configuredChannel === 'sidebar' && executionSurface === 'one-shot'
+  const channel = headlessDefaultCarrier
+    ? detectBrowser('chrome') !== undefined ? 'chrome' : detectBrowser('edge') !== undefined ? 'edge' : 'chrome'
+    : configuredChannel
+  if (channel === 'electron') {
+    const profileRoot = join(dshHome(), BROWSER_PROFILE_DIR)
+    adoptLegacyProfileRoot(profileRoot)
+    const persist = settings.get().cookies.persist
+    const ephemeralDir = persist ? undefined : join(profileRoot, ephemeralProfileName('electron', randomUUID()))
+    if (!persist && ephemeralDir !== undefined) {
+      sweepAbandonedEphemeralProfiles(profileRoot, 'electron')
+      claimEphemeralProfile(ephemeralDir)
+    }
+    // Selecting the standalone carrier is the user's explicit opt-in to the one-time runtime
+    // download. Start it here rather than inside package installation: install-time scripts are
+    // blocked by pnpm and must never decide whether the plugin itself installs (issue #41), but
+    // merely registering the carrier must not leave the runtime forever unprepared either (issue
+    // #106). The attempt is shared per process and never blocks carrier registration; readiness
+    // reports its progress and the panel's prepare button remains the explicit retry path.
+    void provisionElectronInBackground(
+      message => ctx.logger?.info?.(`dsh-builtin-browser: ${message}`),
+    ).then(result => {
+      if (result.status === 'ready' || result.status === 'present') {
+        notifyCompatibilityFactsChanged()
+        if (adoptedCarrier instanceof RemoteElectronViewHost) adoptedCarrier.refreshAvailability()
+      }
+    })
+    ;(globalThis as unknown as Record<string, unknown>).__dshBrowserCarrier = 'standalone-electron'
+    adopt(new RemoteElectronViewHost(defaultHostMainPath(), undefined, undefined, ephemeralDir),
+      `will drive the standalone Electron browser window (on-demand runtime${persist ? '' : ', ephemeral profile'})`, choice)
+    return
+  }
   // Naming a browser is a decision about which one to use, so it also decides whether the
   // desktop sidebar may take over. Skipping discovery for an explicit choice is what makes
   // that choice real — otherwise a user who picked Chrome would silently get the sidebar,
   // and a user who picked a browser that is not installed would never see the explanation
   // written for exactly that case, because the sidebar would quietly replace it.
-  const explicitChoice: boolean = channel !== 'bundled' && channel !== 'auto' && channel !== 'sidebar'
-  if (channel === 'sidebar') {
-    if (!(adoptedCarrier instanceof SidebarOnlyHost)) adopt(requiredSidebar(), 'using only the selected DSH sidebar', choice)
+  if (channel !== 'chrome' && channel !== 'edge') {
+    if (config.viewHost !== undefined) {
+      if (adoptedCarrier !== config.viewHost) adopt(config.viewHost as ElectronBrowserViewHost, 'using the composition-provided sidebar carrier', choice)
+    } else if (!(adoptedCarrier instanceof SidebarOnlyHost)) adopt(requiredSidebar(), 'using only the selected DSH sidebar', choice)
     return
   }
-  if (channel !== 'bundled') {
     const detected = detectBrowser(channel)
     if (detected === undefined) {
-      // `auto` promises to take whatever is available, so falling back is what it
-      // asked for. Naming a browser is a specific request, and quietly satisfying it
-      // with a different one turns the real problem ("no Chrome here") into a
-      // confusing error about Electron later on. Report it instead.
-      if (channel === 'auto') {
-        ctx.logger?.warn?.('dsh-builtin-browser: no installed browser was found; using the bundled browser')
-        if (adoptedCarrier !== undefined) {
-          adopt(new RemoteElectronViewHost(defaultHostMainPath()), 'using the bundled browser', choice)
-        }
-      } else {
-        adopt(new MissingSystemBrowserHost(channel, searchSummary(channel)),
+        const missing = new MissingSystemBrowserHost(channel, searchSummary(channel))
+        adopt(settings.get().browser.systemProfile === 'user' ? new PreferredBrowserViewHost(channel, missing) : missing,
           `the selected ${channel} is not installed — commands will explain how to fix it`)
-      }
     } else {
       // Same profile root as settings-store, history-store and desktop-bridge-host: the
       // `?.dsh` component used to be missing HERE only, so a desktop launched from a
       // shortcut (no DSH_HOME in the environment) put its browser profile in
-      // `C:\Users\<user>\dsh-builtin-browser-host\` while its settings and history lived in
+      // `%USERPROFILE%\dsh-builtin-browser-host\` while its settings and history lived in
       // `~/.dsh/dsh-builtin-browser-host/` — two half-profiles that never met, and a
       // settings panel whose switches appeared not to apply.
       const home = dshHome()
@@ -381,7 +577,10 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
       // that profile goes: a stable directory keeps the user signed in across restarts
       // (the point of using their own browser), while turning persistence off gets a
       // throwaway directory that is removed when the browser is released.
-      const persist = settings.get().cookies.persist
+      // An automatic headless CLI carrier is one-shot automation state, not the person's browser
+      // profile. An ephemeral profile also keeps concurrent one-shot runs under one DSH home from
+      // serializing on the same profile lease.
+      const persist = settings.get().cookies.persist && !headlessDefaultCarrier
       const profileRoot = join(home, BROWSER_PROFILE_DIR)
       adoptLegacyProfileRoot(profileRoot)
       const profileDir = persist
@@ -392,72 +591,25 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
         // so the sweep happens HERE — at the only moment that can still act on a profile
         // whose owner is gone — and before this run claims a directory of its own.
         sweepAbandonedEphemeralProfiles(profileRoot, detected.kind)
-        claimEphemeralProfile(profileDir)
       }
       // The headless mode rides along so a display-less host (systemd, container, SSH-only server)
       // still gets a working browser instead of "exited immediately after launch" — issue #32.
-      adopt(new SystemBrowserViewHost(detected, profileDir, [], persist ? undefined : profileDir,
-        undefined, settings.get().browser.headless, () => settings.get().ui.quiet),
+      ;(globalThis as unknown as Record<string, unknown>).__dshBrowserCarrier = 'launched-plugin-profile'
+      // Quiet is a live user setting, not a property of the external-browser carrier. The host
+      // reads it at launch/page-creation time: quiet mode parks windows off-screen, while turning
+      // it off makes the next windowed open visible. `browser.headless` alone decides whether the
+      // process has a window at all.
+      const quiet = () => settings.get().ui.quiet
+      const managed = new SystemBrowserViewHost(detected, profileDir, [], !persist ? profileDir : undefined,
+        undefined, settings.get().browser.headless, quiet,
+        undefined, { managed: true })
+      adopt(settings.get().browser.systemProfile === 'user' ? new PreferredBrowserViewHost(channel, managed) : managed,
         `will drive the installed ${detected.kind} (${detected.path}${persist ? '' : ', ephemeral profile'})`)
     }
-  } else if (adoptedCarrier !== undefined) {
-    // The original self-hosted carrier was disposed by the first adoption. Switching back
-    // must install a new one, even when no sidebar is found during the discovery below.
-    adopt(new RemoteElectronViewHost(defaultHostMainPath()), 'using the bundled browser', choice)
-  }
-
-  // An explicit choice was already adopted above; discovering the sidebar here would
-  // replace it, which is exactly what this guard prevents.
-  //
-  // Explicit sidebar selection was handled above by its reconnectable sidebar-only host.
-  if (explicitChoice) return
-
-  // The shell may not be up yet. `dsh web` starts before — or entirely without — the desktop app
-  // that hosts the bridge, and a one-shot discovery meant a bridge that appeared a second later
-  // was never adopted for the rest of the process's life. Retry a handful of times over roughly
-  // half a minute, then stop: this is a convenience, not a promise, and the session the user is
-  // already driving in the self-hosted window is not worth replacing minutes into their work.
-  // Each attempt belongs to this choice. A later settings write or teardown cancels its waits,
-  // and an endpoint returned by an already-running discovery is disposed instead of installed.
-  void (async () => {
-    for (const delay of [0, 2_000, 5_000, 15_000]) {
-      if (delay > 0) {
-        try { await wait(delay, undefined, { signal }) } catch { return }
-      }
-      if (signal.aborted || disposed) return
-      let sidebar: Awaited<ReturnType<typeof DesktopBridgeViewHost.discover>>
-      try {
-        sidebar = await DesktopBridgeViewHost.discover(sessionId, () => settings.get().ui.quiet)
-      } catch {
-        sidebar = undefined // discovery is documented not to throw; never let it stop the retries
-      }
-      if (signal.aborted || disposed) {
-        try { sidebar?.dispose?.() } catch { /* the choice no longer owns this result */ }
-        return
-      }
-      if (sidebar === undefined) continue
-      adopt(sidebar, 'driving the desktop sidebar browser', choice)
-      return
-    }
-    // A bridge exists but its sidebar panel is an iframe. Saying nothing here would leave the user
-    // with a second browser window on a machine where they just followed the instructions to
-    // install the bridge, and no way to know the two facts are related. The carrier is not
-    // unavailable by accident: an iframe has no CDP endpoint, so adopting it would fail every call
-    // instead of falling back — see DesktopBridgeViewHost.discover.
-    if (DesktopBridgeViewHost.refusedIframePanel()) {
-      ctx.logger?.warn?.(
-        'dsh-builtin-browser: a desktop bridge is installed, but this shell renders the sidebar '
-        + 'browser panel as an iframe rather than a webview, which exposes no CDP endpoint and '
-        + 'cannot be driven. Using the browser this plugin hosts itself instead — that is the '
-        + 'independent window, not the sidebar. A shell that exposes `dshDesktop.browser` and '
-        + 'enables `webviewTag` would provide a drivable panel.',
-      )
-      return
-    }
-  })()
   }
 
   chooseCarrier()
+  void nativeRegistration.ensure().catch(() => {})
 
   // Wired AFTER the chooser exists, because the handler re-runs it: a settings write that changes
   // `browser.channel` is a request to switch carriers, and answering `ok` without switching is the
@@ -479,18 +631,25 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
     if (typeof injectPreview !== 'function') return
     try {
       injectPreview(['webServer', 'browser'], (host) => {
+        installWebPanelAutomationRoute(host, ctx, webPanelAutomation)
         const browser = (ctx as unknown as { browser?: PreviewBrowser }).browser
         if (browser === undefined) return
         host.effect(() => host.webServer.register({
           kind: 'exact',
           path: PREVIEW_ROUTE,
-          handler: authenticated(ctx, (request, response) => handlePreviewFrame(request, response, settings, browser)),
+          auth: 'required',
+          handler: paired(ctx, (request, response) => handlePreviewFrame(request, response, settings, browser)),
         }, 'dsh-builtin-browser: live view frame'))
-        // The list the panel needs before it can build a frame URL at all: session ids only.
+        // The Web sidebar's iframe has no handle into a cross-origin guest, so the guest is served
+  // through this prefix instead: same origin, readable, injectable. See guest-route.ts.
+  installSurfaceCoordinationRoutes(host, ctx, { settings, adoptedCarrier: () => adoptedCarrier })
+  // The guest proxy is registered by the root line (see src/web-guest.ts): on web the Electron line can be disabled.
+  // The list the panel needs before it can build a frame URL at all: session ids only.
         host.effect(() => host.webServer.register({
           kind: 'exact',
           path: PREVIEW_SESSIONS_ROUTE,
-          handler: authenticated(ctx, (request, response) => handlePreviewSessions(request, response, settings, browser)),
+          auth: 'required',
+          handler: paired(ctx, (request, response) => handlePreviewSessions(request, response, settings, browser)),
         }, 'dsh-builtin-browser: live view sessions'))      })
     } catch {
       // No web server on this surface: watching is simply unavailable, and nothing else changes.
@@ -505,8 +664,7 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
    * exactly like the other two.
    * @param ctx - the plugin context.
    */
-  /** Where the panel asks to install or remove the bridge. */
-  const BRIDGE_ACTION_ROUTE = '/dsh-builtin-browser/bridge-action'
+  /** Where the panel asks to install or remove the bridge (the path is declared in browser-policy). */
   let bridgeActionRunning = false
 
   /**
@@ -537,8 +695,11 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
     }
     const root = findDesktopInstall()
     if (root === undefined) {
-      // Nothing to patch: say so instead of running an installer against a guess.
-      replyJson(response, 409, { ok: false, error: 'no DSH Desktop install was found on this machine' })
+      // Nothing to patch: say so instead of running an installer against a guess. A third-party
+      // shell is named as such so the refusal is not mistaken for a missing install.
+      const shell = detectDesktopShell({ preferredBrowser: settings.get().browser.channel })
+      replyJson(response, 409, { ok: false, error: shell.kind === 'none' ? 'no DSH Desktop install was found on this machine' : `not patchable: ${shell.reason}`, shell,
+        maintenance: planMaintenance(hostProfile({ shell }), action === 'install' ? 'install' : 'remove') })
       return
     }
     if (bridgeActionRunning) {
@@ -577,32 +738,39 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
     if (typeof injectStatus !== 'function') return
     try {
       injectStatus(['webServer'], (host) => {
-        const automaticMaintenance = createAutomaticMaintenanceHandler({
-          supported: () => process.platform === 'win32',
-          busy: () => bridgeActionRunning,
-          read: () => readAutomaticMaintenance(),
-          commit: async id => { await commitAutomaticMaintenance(id) },
-          start: async (action, options) => {
-            const root = findDesktopInstall()
-            if (root === undefined) throw new Error('no verified DSH Desktop installation was found')
-            return await runWithManualBridgePreference(action, patch => settings.update(patch),
-              async () => await startAutomaticMaintenance(action, root, options))
-          },
+        const hostPatchMaintenance = createHostPatchMaintenance({
+          modules: () => servedClientModules(ctx.get('clientModules')),
+          desktop: () => process.versions.electron !== undefined,
+          tauri: () => runningTauriRuntime()?.runtime,
+          host: () => hostProfile({
+            shell: detectDesktopShell({ preferredBrowser: settings.get().browser.channel }),
+            web: process.versions.electron === undefined && runningTauriRuntime() === undefined,
+          }),
         })
         host.effect(() => host.webServer.register({
-          kind: 'exact', path: AUTOMATIC_MAINTENANCE_ROUTE,
+          kind: 'exact', path: HOST_PATCH_ROUTE, auth: 'required',
+          handler: authenticated(ctx, hostPatchMaintenance),
+        }, 'dsh-builtin-browser: Web host patch maintenance'))
+        const automaticMaintenance = createAutomaticMaintenanceHandler(automaticMaintenanceRouteDeps({
+          busy: () => bridgeActionRunning, updatePreference: patch => settings.update(patch),
+        }))
+        host.effect(() => host.webServer.register({
+          kind: 'exact', path: AUTOMATIC_MAINTENANCE_ROUTE, auth: 'required',
           handler: authenticated(ctx, automaticMaintenance),
         }, 'dsh-builtin-browser: explicit automatic bridge maintenance'))
         host.effect(() => host.webServer.register({
           kind: 'exact',
           path: BRIDGE_STATUS_ROUTE,
-          handler: authenticated(ctx, (request, response) => handleBridgeStatus(request, response)),
+          auth: 'required',
+          handler: authenticated(ctx, async (request, response) => handleBridgeStatus(request, response, undefined,
+            await readHostExtensionStatus(dshHome()), undefined, undefined, settings.get().browser.channel)),
         }, 'dsh-builtin-browser: bridge status'))
         // The panel prepares a launcher without changing the running Desktop. Direct local
         // maintenance remains available once Desktop has exited.
         host.effect(() => host.webServer.register({
           kind: 'exact',
           path: BRIDGE_ACTION_ROUTE,
+          auth: 'required',
           handler: authenticated(ctx, (request, response) => handleBridgeAction(request, response)),
         }, 'dsh-builtin-browser: bridge action'))
       })
@@ -611,7 +779,11 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
     }
   }
 
-  installSettingsRoute(ctx, settings, () => { chooseCarrier() })
+  installSettingsRoute(ctx, settings, () => { chooseCarrier() }, origin => {
+    const provider = referenceProvider
+    if (provider === undefined) return Promise.resolve({ state: 'carrier-unavailable', detail: 'no browser carrier is registered' })
+    return provider.inspectCookiesForOrigin(origin)
+  })
 
   // Bridge maintenance is explicit and requires DSH Desktop to be closed. Loading a provider
   // never starts an installer, including with an older settings file's bridge.autoInstall=true.
@@ -635,21 +807,41 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
       inject?: (deps: readonly string[], callback: (host: WebServerHost) => void) => void
     }).inject
     if (typeof injectRuntime !== 'function') return
+    let carrierRefresh: Promise<void> | undefined
+    let carrierRefreshAt = 0
     const deps = {
-      report: () => readRuntimeStatus({
-        channel: () => settings.get().browser.channel,
-        selectedCarrier: () => adoptedCarrier instanceof DesktopBridgeViewHost || adoptedCarrier instanceof SidebarOnlyHost ? 'sidebar'
-          : adoptedCarrier instanceof SystemBrowserViewHost ? 'system' : 'bundled',
-        hasBinary: hasElectronRuntime,
-        provision: provisionSnapshot,
-        bridge: () => {
-          const root = findDesktopInstall()
-          return root === undefined ? undefined : readBridgeStatus(root)
-        },
-        // Installed is not running: the install tree survives a reboot, the endpoint does not. Both
-        // readings are cheap and side-effect free — a file read and a signal-0 pid check.
-        endpoint: () => readBridgeEndpoint(),
-      }),
+      report: async () => {
+        const mainExtension = await readHostExtensionStatus(dshHome())
+        return { ...await readRuntimeStatus({
+          nativeHostRegistration: () => Object.fromEntries(registrationStatus),
+          channel: () => settings.get().browser.channel,
+          systemProfile: () => settings.get().browser.systemProfile,
+          extensionConnection: () => isPreferredCarrier(adoptedCarrier) ? {
+            ...adoptedCarrier.connectionStatus(), install: extensionInstallHelp(adoptedCarrier.browser), registration: registrationStatus.get(adoptedCarrier.browser),
+          } : undefined,
+          carrierHistory: () => carrierHistory.map(entry => entry.reason),
+          selectedCarrier: () => adoptedCarrier instanceof DesktopBridgeViewHost || adoptedCarrier instanceof SidebarOnlyHost ? 'sidebar'
+            : adoptedCarrier instanceof PreferredBrowserViewHost ? adoptedCarrier.activeCarrier()
+            : adoptedCarrier instanceof ExtensionBrowserViewHost ? 'extension'
+            : adoptedCarrier instanceof SystemBrowserViewHost ? 'system'
+            : adoptedCarrier instanceof RemoteElectronViewHost ? 'bundled'
+            : 'bundled',
+          fallbackReason: () => adoptedCarrier instanceof PreferredBrowserViewHost ? adoptedCarrier.fallbackReason : undefined,
+          systemConnection: () => adoptedCarrier instanceof PreferredBrowserViewHost ? adoptedCarrier.fallback.connectionStatus?.() : adoptedCarrier instanceof SystemBrowserViewHost ? adoptedCarrier.connectionStatus() : undefined,
+          webSidebar: () => process.versions.electron === undefined && runningTauriRuntime() === undefined,
+          hasBinary: hasElectronRuntime,
+          provision: provisionSnapshot,
+          bridgeError: () => DesktopBridgeViewHost.compatibilityError(),
+          shell: () => detectDesktopShell({ preferredBrowser: settings.get().browser.channel }),
+          bridge: () => {
+            const root = findDesktopInstall()
+            return root === undefined ? undefined : readBridgeStatus(root, mainExtension)
+          },
+          // Installed is not running: the install tree survives a reboot, the endpoint does not. Both
+          // readings are cheap and side-effect free — a file read and a signal-0 pid check.
+          endpoint: () => readBridgeEndpoint(),
+        }), carrierRefreshPending: carrierRefresh !== undefined }
+      },
       // `force` is what makes the panel's retry button mean anything: without it the answer would be
       // the settled failure the user is trying to replace. An attempt still running is joined.
       provision: () => {
@@ -657,22 +849,84 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
           message => ctx.logger?.info?.(`dsh-builtin-browser: ${message}`),
           undefined,
           { force: true },
-        )
+        ).then(result => {
+          if (result.status === 'ready' || result.status === 'present') {
+            notifyCompatibilityFactsChanged()
+            if (adoptedCarrier instanceof RemoteElectronViewHost) adoptedCarrier.refreshAvailability()
+          }
+        })
         return provisionSnapshot()
       },
     }
     try {
       injectRuntime(['webServer'], (host) => {
+        host.effect(() => host.webServer.register({ kind: 'exact', path: EXTENSION_INSTALL_ROUTE, auth: 'required', handler: authenticated(ctx, async (request, response) => {
+          if (request.method !== 'POST') { response.writeHead(405); response.end(); return }
+          if (!sameOrigin(request, true)) { response.writeHead(403); response.end(); return }
+          if (!isDirectLoopback(request)) { response.writeHead(403); response.end(); return }
+          try {
+            const browser = settings.get().browser.channel === 'chrome' ? 'chrome' : 'edge'
+            if (isPreferredCarrier(adoptedCarrier)) await adoptedCarrier.refreshStatus()
+            const connected = isPreferredCarrier(adoptedCarrier) ? adoptedCarrier.connectionStatus().connected : await probeExtension(browser)
+            const result = await installExtension(browser, connected)
+            response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify(result))
+          } catch (error) { response.writeHead(200, { 'content-type': 'application/json' }); response.end(JSON.stringify({ ok: false, detail: String(error) })) }
+        }) }, 'dsh-builtin-browser: install extension'))
         host.effect(() => host.webServer.register({
           kind: 'exact',
           path: RUNTIME_STATUS_ROUTE,
-          handler: authenticated(ctx, (request, response) => handleRuntimeStatus(request, response, deps)),
+          auth: 'required',
+          handler: authenticated(ctx, async (request, response) => {
+            if (request.method === 'GET' && isPreferredCarrier(adoptedCarrier)) {
+              // Rate-limit the kicks: without a gap a dead relay chains one slow refresh into the
+              // next poll forever — the pending flag would never let the panel stop polling. The
+              // panel's explicit recheck (`?refresh=1`) asks for a live reading and skips the gap.
+              const forced = request.url?.includes('refresh=1') === true
+              if (!carrierRefresh && (forced || Date.now() - carrierRefreshAt >= CARRIER_REFRESH_MIN_INTERVAL_MS)) {
+                carrierRefreshAt = Date.now()
+                carrierRefresh = kickStatusRefresh(adoptedCarrier)?.finally(() => { carrierRefresh = undefined })
+              }
+            }
+            await handleRuntimeStatus(request, response, deps)
+          }),
         }, 'dsh-builtin-browser: runtime status'))
         host.effect(() => host.webServer.register({
           kind: 'exact',
           path: RUNTIME_PROVISION_ROUTE,
+          auth: 'required',
           handler: authenticated(ctx, (request, response) => handleRuntimeProvision(request, response, deps)),
         }, 'dsh-builtin-browser: runtime provision'))
+        host.effect(() => host.webServer.register({
+          kind: 'exact',
+          path: COMPAT_REPORT_ROUTE,
+          auth: 'required',
+          handler: authenticated(ctx, (request, response) => handleCompatReport(request, response, {
+            pluginVersion: PLUGIN_VERSION,
+            collect: options => collectCompatibilityFacts({
+              ...options,
+              ...process.versions.electron === undefined && runningTauriRuntime() === undefined ? {
+                web: true,
+                webPanelPresent: true,
+                webPatchable: (() => {
+                  try {
+                    const directory = servedSidebarPackage(servedClientModules(ctx.get('clientModules')))
+                    accessSync(join(directory, 'lib/client.js'), constants.W_OK)
+                    return true
+                  } catch { return false }
+                })(),
+              } : {},
+            }),
+          })),
+        }, 'dsh-builtin-browser: compatibility report'))
+        host.effect(() => host.webServer.register({
+          kind: 'exact',
+          path: AUDIT_ROUTE,
+          auth: 'required',
+          handler: authenticated(ctx, (request, response) => {
+            persistentAudit.updateLimits(settings.get().audit)
+            return handleAudit(request, response, { persistent: persistentAudit })
+          }),
+        }, 'dsh-builtin-browser: browser audit'))
       })
     } catch {
       // No web server: the panel is unreachable, and the readiness report has no reader.
@@ -680,203 +934,63 @@ export function apply(ctx: Context & { browser: BrowserRuntime }, config: Config
   }
 
   /**
-   * Re-run the carrier choice when the settings FILE changes on disk.
+   * Expose the shared start-page shortcut list on the host's web server.
    *
-   * The route above covers a write through the panel. It does not cover a person editing
-   * `settings.json` by hand — and that is how `browser.channel` gets changed when the panel is
-   * unreachable or the user prefers the file. Measured: the document said `sidebar` and the plugin
-   * kept driving the self-hosted window built for the previous choice, because nothing re-read it.
-   *
-   * Change detection is on the channel alone, not the mtime: a poll that re-chose the carrier on
-   * every unrelated save would tear down and rebuild a working browser session for a switch that
-   * cannot affect it. mtime is only the cheap trigger to go and look.
+   * The sidebar edits the section through the settings RPC; this face exists for a
+   * caller that has no sidebar — an agent, a script, or a verification run — and it
+   * writes the SAME section through `ctx.settings`, so both paths see one list.
+   * @param host - the plugin context.
    */
-  const watchSettingsFile = (): void => {
-    const file = settingsPath()
-    let lastChannel = settings.get().browser.channel
-    let lastMtime = 0
-    try { lastMtime = statSync(file).mtimeMs } catch { /* not written yet */ }
-    const timer = setInterval(() => {
-      if (disposed) { clearInterval(timer); return }
-      let mtime = 0
-      try { mtime = statSync(file).mtimeMs } catch { return }
-      if (mtime === lastMtime) return
-      lastMtime = mtime
-      const channel = settings.get().browser.channel
-      if (channel === lastChannel) return
-      lastChannel = channel
-      ctx.logger?.info?.(`dsh-builtin-browser: settings changed on disk, re-choosing the carrier for channel "${channel}"`)
-      chooseCarrier()
-    }, 5_000)
-    // Unref-ed so a poll never holds the process open.
-    timer.unref?.()
-    ctx.effect(() => () => { clearInterval(timer) }, "dsh-builtin-browser: settings file watch")
+  function installShortcutRoutes(host: Context): void {
+    const injectRoutes = (host as unknown as {
+      inject?: (deps: readonly string[], callback: (scope: WebServerHost) => void) => void
+    }).inject
+    if (typeof injectRoutes !== 'function') return
+    const store = createShortcutStore(() => (host as unknown as {
+      get?: (name: string) => ShortcutSettings | undefined
+    }).get?.('settings'))
+    const handlers = createShortcutRouteHandlers(store)
+    try {
+      injectRoutes(['webServer'], (scope) => {
+        const routes: readonly (readonly [string, BrowserHttpHandler, string])[] = [
+          [SHORTCUTS_ROUTE, handlers.list, 'dsh-builtin-browser: start-page shortcuts'],
+          [SHORTCUT_ADD_ROUTE, handlers.add, 'dsh-builtin-browser: start-page shortcut add'],
+          [SHORTCUT_REMOVE_ROUTE, handlers.remove, 'dsh-builtin-browser: start-page shortcut remove'],
+        ]
+        for (const [path, handler, label] of routes) {
+          scope.effect(() => scope.webServer.register({
+            kind: 'exact',
+            path,
+            auth: 'required',
+            handler: authenticated(host, handler),
+          }, label))
+        }
+      })
+    } catch {
+      // No web server: the shortcut seam stays available to the agent tool.
+    }
   }
-  watchSettingsFile()
+
+
+  watchCarrierSettingsFile(ctx, settings, () => chosenSettingsKey, () => disposed, chooseCarrier)
   installPreviewRoute(ctx, settings)
   installBridgeStatusRoute(ctx)
   installRuntimeStatusRoute(ctx, settings)
-}
-
-/** Route the settings panel reads and writes. */
-const SETTINGS_ROUTE = '/dsh-builtin-browser/settings'
-
-/**
- * The directory under the DSH home that holds this plugin's browser profile.
- *
- * Named once, because every consumer of it must agree: `settingsPath()` and the history
- * store resolve their own copy from `$DSH_HOME`, and a profile written under a different
- * root than the settings document is a pair that silently never meets.
- */
-const BROWSER_PROFILE_DIR = 'dsh-builtin-browser-host'
-
-/**
- * Move a browser profile left behind by the old layout into the directory the plugin uses now.
- *
- * Before the `?.dsh` component was added here, a desktop launched from a shortcut (no `DSH_HOME`
- * in the environment) put its browser profile in `<homedir>/dsh-builtin-browser-host/` while its
- * settings and history lived in `<homedir>/.dsh/dsh-builtin-browser-host/`. Login state lives
- * INSIDE the browser profile, so leaving the old directory behind silently signs the user out of
- * everything they had signed into — reported after the fix shipped, as a one-time cost of it.
- *
- * That cost does not have to be paid. The move happens only when the new location is absent, so a
- * profile in use is never overwritten, and every failure — a cross-device rename, a permission
- * problem, a profile another process holds — falls through to an empty profile, which is exactly
- * what would have happened without this function. The old directory is then left untouched rather
- * than deleted, because a half-moved profile is worse than a stale one.
- *
- * @param profileRoot - the root the plugin resolves today (`<DSH_HOME>/dsh-builtin-browser-host`).
- * @param legacyRoot - the pre-`DSH_HOME` layout's root. Injected so the move can be exercised
- *   without touching the real home directory.
- */
-export function adoptLegacyProfileRoot(
-  profileRoot: string,
-  legacyRoot: string = join(homedir(), BROWSER_PROFILE_DIR),
-): void {
-  try {
-    if (legacyRoot === profileRoot) return
-    if (!existsSync(legacyRoot) || existsSync(profileRoot)) return
-    // `renameSync` needs the destination's PARENT to exist, and on a fresh install it does not:
-    // the old layout never created `.dsh` at all. Creating it is harmless if it is already there.
-    mkdirSync(dirname(profileRoot), { recursive: true })
-    renameSync(legacyRoot, profileRoot)
-  } catch {
-    // Nothing here is worth failing an apply over; the fallback is the pre-existing behaviour.
+  const referenceService = createPanelReferenceService(ctx)
+  const referenceCarrier = (): BrowserReferenceCarrier => {
+    const channel = settings.get().browser.channel
+    return channel === 'chrome' || channel === 'edge' ? channel : 'sidebar'
   }
-}
 
-/** What the frame route needs from the browser service. */
-interface PreviewBrowser {
-  exists(session: string): boolean
-  capturePassive(session: string, signal?: AbortSignal): Promise<{ readonly dataUrl: string }>
-  watchableSessions?(): readonly string[]
-}
+  /**
+   * The durable hand-off. A capture is frozen into the queue with the FULL
+   * snapshot, so the client can restore a draft after the page closed or DSH
+   * restarted without asking the browser for anything (§12.2).
+   */
+  const deliveryQueue = createDeliveryQueue()
+  installReferenceRoutes(ctx, referenceService, referenceCarrier, deliveryQueue, () => referenceProvider?.referenceStatus() ?? null)
+  installShortcutRoutes(ctx)
 
-/** Bind the host's signed browser-session authentication to a plugin route. */
-function authenticated(ctx: Context, handler: BrowserHttpHandler): BrowserHttpHandler {
-  return authenticatedRoute(() => {
-    const surface = ctx as unknown as { get(name: string): BrowserConnection | undefined }
-    return surface.get('connection')
-  }, handler)
-}
-
-/** The host web-server surface this plugin uses, described structurally. */
-interface WebServerHost {
-  readonly webServer: {
-    register(
-      spec: {
-        readonly kind: 'exact'
-        readonly path: string
-        readonly handler: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>
-      },
-      label?: string,
-    ): () => void
-  }
-  effect(callback: () => (() => void) | void): void
-}
-
-/**
- * Expose the settings document over the host's web server, which is how the
- * settings panel reads and writes it. A host without that service (headless /
- * CLI surfaces) simply skips this: the panel is then unreachable and the file
- * stays hand-editable — never a plugin-startup failure.
- * @param ctx - the plugin context.
- * @param settings - the settings document to expose.
- */
-function installSettingsRoute(
-  ctx: Context,
-  settings: SettingsStore,
-  onChannelChange?: () => void,
-): void {
-  const inject = (ctx as unknown as {
-    inject?: (deps: readonly string[], callback: (host: WebServerHost) => void) => void
-  }).inject
-  if (typeof inject !== 'function') return
-  try {
-    inject(['webServer'], (host) => {
-      host.effect(() => host.webServer.register({
-        kind: 'exact',
-        path: SETTINGS_ROUTE,
-        handler: authenticated(ctx, (request, response) => handleSettingsRequest(request, response, settings, onChannelChange)),
-      }, 'dsh-builtin-browser: settings'))
-    })
-  } catch {
-    // No web server on this surface: the settings file remains the interface.
-  }
-}
-
-/**
- * One settings round-trip: `GET` reads the document, `PUT`/`POST` merges a
- * partial patch into it. Admission lives in `settings-route.ts` so it can be tested.
- * @param request - the incoming request.
- * @param response - the response to write.
- * @param settings - the settings document.
- * @param onChannelChange - re-runs the carrier choice when this write changed `browser.channel`.
- */
-async function handleSettingsRequest(
-  request: IncomingMessage,
-  response: ServerResponse,
-  settings: SettingsStore,
-  onChannelChange?: () => void,
-): Promise<void> {
-  const json = (status: number, body: unknown): void => {
-    writeJsonText(response, status, JSON.stringify(body), {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    })
-  }
-  const method = request.method ?? 'GET'
-  if (!sameOrigin(request, method !== 'GET')) {
-    json(403, { ok: false, error: 'cross-origin request refused' })
-    return
-  }
-  if (method === 'GET') {
-    json(200, { ok: true, settings: settings.get(), path: settings.path() })
-    return
-  }
-  if (method !== 'PUT' && method !== 'POST') {
-    response.writeHead(405, { allow: 'GET, PUT' })
-    response.end()
-    return
-  }
-  try {
-    const text = await readTextBody(request)
-    const patch: unknown = text.trim() === '' ? {} : JSON.parse(text)
-    const before = settings.get().browser.channel
-    const updated = settings.update(patch)
-    // A changed `browser.channel` is a request to switch carriers, not just a value to store. The
-    // choice is re-run here so the write takes effect now — and the response says so, because a
-    // caller that cannot tell "applied" from "stored for later" has no way to know what it got,
-    // which is exactly how a write that did nothing read as a success.
-    const channelChanged = updated.browser.channel !== before
-    if (channelChanged) onChannelChange?.()
-    json(200, {
-      ok: true,
-      settings: updated,
-      ...channelChanged ? { carrierRechosen: true } : {},
-    })
-  } catch (error) {
-    json(400, { ok: false, error: `invalid settings patch: ${String(error)}` })
-  }
+  installReferenceCapture(ctx, referenceService, referenceCarrier, deliveryQueue, sessionId)
 }
 

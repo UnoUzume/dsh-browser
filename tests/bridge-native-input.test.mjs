@@ -16,6 +16,12 @@ source = source.replace(/import \{([^}]+)\} from ['"]electron['"]/, 'const {$1} 
 source = source.replace(/^start\(\)$/m, '').replace(/^main\(\)$/m, '')
 source += '\nexport { sendCdp, nativeKeyEvent };\n'
 writeFileSync(join(folder, 'bridge.mjs'), source)
+writeFileSync(join(folder, 'guest-proxy.mjs'), readFileSync(new URL('../desktop-bridge/guest-proxy.mjs', import.meta.url)))
+writeFileSync(join(folder, 'native-guests.mjs'), readFileSync(new URL('../desktop-bridge/native-guests.mjs', import.meta.url)))
+writeFileSync(join(folder, 'download-commit.mjs'), readFileSync(new URL('../desktop-bridge/download-commit.mjs', import.meta.url)))
+writeFileSync(join(folder, 'download-electron-network.mjs'), readFileSync(new URL('../desktop-bridge/download-electron-network.mjs', import.meta.url)))
+writeFileSync(join(folder, 'webview-autofill.mjs'), readFileSync(new URL('../desktop-bridge/webview-autofill.mjs', import.meta.url)))
+writeFileSync(join(folder, 'autofill-inpage-source.mjs'), readFileSync(new URL('../desktop-bridge/autofill-inpage-source.mjs', import.meta.url)))
 const { sendCdp, nativeKeyEvent } = await import(pathToFileURL(join(folder, 'bridge.mjs')))
 after(() => { delete globalThis.__nativeInputElectron; assert.ok(resolve(folder).startsWith(resolve(tmpdir()) + sep)); rmSync(folder, { recursive: true, force: true }) })
 
@@ -73,4 +79,137 @@ test('non-webview targets retain their normal CDP path', async () => {
   await sendCdp(5, 'Input.insertText', { text: 'window' })
   assert.deepEqual(seen.text, [])
   assert.equal(seen.cdp[0].method, 'Input.insertText')
+})
+
+test('a hung CDP or native text command times out without stopping other guests', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const native of [false, true]) {
+    const id = native ? 71 : 70
+    const { guest, seen } = page(id)
+    const original = guest.debugger.sendCommand
+    if (native) guest.insertText = () => new Promise(() => {})
+    else guest.debugger.sendCommand = () => new Promise(() => {})
+    const method = native ? 'Input.insertText' : 'Runtime.evaluate'
+    const stuck = sendCdp(id, method, { text: 'x' })
+    const rejected = assert.rejects(stuck, new RegExp(`cdp command ${method} on guest ${id} did not answer within 15000ms`))
+    await sendCdp(5, 'Runtime.evaluate', {})
+    t.mock.timers.tick(14_999)
+    assert.deepEqual(seen.cdp, [])
+    t.mock.timers.tick(1)
+    await rejected
+    guest.debugger.sendCommand = original
+    assert.equal(seen.cdp.length, 0)
+    await sendCdp(5, 'Runtime.evaluate', {})
+  }
+})
+
+test('an operation deadline sizes the bridge command timeout and carries a stable code', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const { guest } = page(73)
+  guest.debugger.sendCommand = () => new Promise(() => {})
+  const deadline = Date.now() + 20_000
+  const stuck = sendCdp(73, 'Runtime.evaluate', { expression: 'while(1){}' }, undefined, deadline)
+  const rejected = assert.rejects(stuck, error => {
+    assert.equal(error.code, 'BROWSER_CDP_TIMEOUT')
+    assert.match(error.message, /did not answer within 21000ms/)
+    return true
+  })
+  // The command enters through its per-guest queue, so flush that microtask before
+  // advancing time; otherwise the clock is ticked before the timer exists.
+  await Promise.resolve()
+  await Promise.resolve()
+  t.mock.timers.tick(20_999)
+  t.mock.timers.tick(1)
+  await rejected
+})
+
+test('late command effects cannot overwrite a later command on the same page', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const native of [false, true]) {
+    const id = native ? 75 : 74
+    const { guest } = page(id)
+    const effects = []
+    let finish
+    const execute = async (_method, params) => {
+      if (params.text === 'old') await new Promise(resolve => { finish = resolve })
+      effects.push(params.text)
+      return {}
+    }
+    if (native) guest.insertText = text => execute('', { text })
+    else guest.debugger.sendCommand = execute
+    const method = native ? 'Input.insertText' : 'Runtime.evaluate'
+    const first = assert.rejects(sendCdp(id, method, { text: 'old' }), /did not answer within 15000ms/)
+    let queuedSettled = false
+    const queued = sendCdp(id, method, { text: 'new' }).then(() => { queuedSettled = true })
+    // Let the first command enter Chromium before advancing its deadline.
+    await Promise.resolve()
+    await Promise.resolve()
+    t.mock.timers.tick(15_000)
+    await first
+    assert.deepEqual(effects, [])
+    assert.equal(queuedSettled, false, 'no later input was sent before the uncertain operation settled')
+    finish()
+    await queued
+    assert.deepEqual(effects, ['old', 'new'], 'the page takes commands again once the late one settles')
+    const replacement = page(id)
+    await sendCdp(id, 'Runtime.evaluate', {})
+    assert.equal(replacement.seen.cdp.length, 1, 'a replacement webContents is not blocked by the settled effect')
+  }
+})
+
+test('a queued command whose deadline expires is never dispatched', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const { guest, seen } = page(77)
+  let finishFirst
+  guest.debugger.sendCommand = (method, params) => {
+    seen.cdp.push({ method, params })
+    if (params?.expression === 'first') return new Promise(resolve => { finishFirst = () => resolve({}) })
+    return Promise.resolve({})
+  }
+  const first = sendCdp(77, 'Runtime.evaluate', { expression: 'first' }, undefined, Date.now() + 60_000)
+  const expired = sendCdp(77, 'Runtime.evaluate', { expression: 'expired' }, undefined, Date.now() + 10_000)
+  await Promise.resolve()
+  await Promise.resolve()
+  t.mock.timers.tick(10_000)
+  finishFirst()
+  await first
+  await assert.rejects(expired, error => {
+    assert.equal(error.code, 'BROWSER_CDP_TIMEOUT')
+    assert.match(error.message, /expired while queued and was not dispatched/)
+    return true
+  })
+  assert.deepEqual(seen.cdp.map(entry => entry.params.expression), ['first'])
+})
+
+test('terminateExecution bypasses a hung page command so quarantine recovery can complete', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { guest, seen } = page(76)
+  let finishHung
+  guest.debugger.sendCommand = (method, params) => {
+    seen.cdp.push({ method, params })
+    if (params?.expression === 'hang') return new Promise(resolve => { finishHung = () => resolve({}) })
+    return Promise.resolve({})
+  }
+  const hung = assert.rejects(sendCdp(76, 'Runtime.evaluate', { expression: 'hang' }), /did not answer within 15000ms/)
+  await Promise.resolve()
+  await Promise.resolve()
+  t.mock.timers.tick(15_000)
+  await hung
+  await sendCdp(76, 'Runtime.terminateExecution')
+  const probe = sendCdp(76, 'Runtime.evaluate', { expression: 'probe-after-recovery' })
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.deepEqual(seen.cdp.map(entry => entry.method), ['Runtime.evaluate', 'Runtime.terminateExecution'])
+  finishHung()
+  await probe
+  assert.deepEqual(seen.cdp.map(entry => entry.method), ['Runtime.evaluate', 'Runtime.terminateExecution', 'Runtime.evaluate'])
+})
+
+test('successful and rejected commands clear their timeout timers', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { guest } = page(72)
+  await sendCdp(72, 'Runtime.evaluate', {})
+  guest.debugger.sendCommand = async () => { throw new Error('command failed') }
+  await assert.rejects(sendCdp(72, 'Runtime.evaluate', {}), /command failed/)
+  t.mock.timers.tick(30_000)
 })

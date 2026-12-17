@@ -1,2 +1,7 @@
 # Normalize all text files to LF in the repository (checkout may convert to CRLF on Windows).
 * text=auto eol=lf
+
+# Generated CompatReport contract snapshots (tests/compat-matrix.test.mjs).
+tests/fixtures/compat/*.json linguist-generated=true
+# Packed host-patch specs are binary: text normalisation once shipped them as 0-byte files.
+*.gz binary

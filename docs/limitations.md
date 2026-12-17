@@ -1,93 +1,50 @@
-# 已知限制
+# Compatibility and boundaries
 
-这些是本插件**有意接受**或**受宿主约束**的边界。它们不是待办事项：写在这里是因为"知道为什么"能省掉一次排查。
+<a id="host-and-installation"></a>
+<a id="宿主与安装"></a>
 
-## 截图
+## Host and installation
 
-- JPEG 在**自托管**与**本机 Chrome / Edge** 上可用;**桌面端侧栏**走外壳的 `webContents.debugger`,其 Electron 的 CDP JPEG 编码会挂起,因此该载体下请求 JPEG 会返回 PNG。
-- 降采样(`maxWidth`/`maxHeight`)**三种载体都支持**(经 CDP `clip.scale`,或自托管走原生 `capturePage`)。
-- 自托管截图优先走 Electron 原生 `capturePage`(CDP `captureScreenshot` 在多视图下会挂起);截图前自动把目标标签置顶 —— 除非开启**安静模式**,那时不碰窗口(见下)。
-- `fullPage` 在部分主机的**软件合成**下不稳定 —— 请求 `fullPage` 时**原生 `capturePage` 路径被整体跳过**(它没有捕获滚动区以外内容的能力),因此**三种载体都走 CDP 的 `captureBeyondViewport`**。也就是说 `fullPage` 的不稳定性与载体无关,任何载体都可能碰到;只有视口截图才优先走原生路径。
+- **DSH version requirement:** `1.0.x` requires DSH **`>=0.2.2-rc.3 <0.3.0`** (CI continuously validates `0.2.2-rc.3`, `0.2.2-rc.5`, `0.2.3-alpha.3`, `0.2.3-alpha.4`, `0.3.0-alpha.1`, `0.3.0-rc.1`, and `0.3.0-rc.2`; DSH evaluates prereleases inside this range). Desktop shells still embedding `0.2.2-rc.1` (such as `dataelement/dsh-desktop` 0.14.0) should wait for the shell to upgrade its base, or remain on `0.5.8` for now.
+- **Desktop:** Windows and macOS provide in-settings bridge maintenance. Available functionality depends on host-exposed interfaces and bridge state. Host patches are verified against supported DSH **0.2.2-rc.3 / rc.5, 0.2.3-alpha.3 / alpha.4, and 0.3.0-alpha.1 / rc.1 / rc.2** builds; arbitrary artifacts with the same version string are not promised to apply. The rc.5 Desktop patch baseline comes from a source build and does not mean every distributed package has been verified. Unrecognized files, backups, or conflicting modifications are refused rather than force-installed.
+- **Web:** the proxied sidebar can be navigated, observed, clicked, and typed into by the agent through the authenticated guest command channel. This is not CDP: input is synthetic DOM input, and screenshots, downloads, cookie export/import, native tabs, native views, and opener semantics are unavailable. The Web host patch does not upgrade an iframe into a native browser.
+- **No standalone fallback:** default and legacy `bundled` / `auto` values use only the sidebar; there is no path that automatically chooses an external browser. Standalone Electron starts only after explicit selection, and that selection triggers a one-time runtime download rather than a silent fallback.
+- **Native child tabs:** Desktop hosts with protocol support place real browser child pages in the same sidebar. Web and older hosts with only URL notification support only child tabs that do not depend on opener; they do not fabricate window handles or cover the original tab to impersonate a new one. See the [child-tab contract](child-tabs.md).
+- **Quiet mode:** plugin operations do not steal system focus or move the system mouse. Browser debugging infobars, permission prompts, download prompts, and similar UI remain outside plugin control.
 
-## 验证与登录
+## Web isolation and site compatibility
 
-- 人机验证(CAPTCHA)无法自动解决:快照会标注检测到的挑战,此时应请用户在共享窗口中人工完成,而不是反复重试。
-- `dsh_browser_auth` 的 cookie 往返**不保留** `hostOnly`/`sameSite` 字段(host-only cookie 恢复后变成 domain cookie)。
-- `flush` **只导出当前页所属站点的 cookie**,不是整台机器的共享 cookie 罐 —— 范围按本会话所在页面的 URL 收敛;页面没有可用 URL 时**直接拒绝**,而不是扩大范围去读全部域(自托管侧栏载体报"无法确定 cookie 范围",CDP 载体报 `BROWSER_AUTH_SCOPE_UNKNOWN`)。
-- `dsh_browser_restrict` 的白名单**也管着 `dsh_browser_auth`**,因为 `restore` 是向任意域写 cookie 的动作,不是观察。
-- 自托管浏览器的 cookie 在磁盘上**以明文存储**(Electron 默认行为);需要加密落盘的部署应在宿主层接入系统钥匙串 / DPAPI。
+Pages and nested iframes are proxied. Site cookies are held by the plugin, which does not read the DSH application's own credentials. DSH 0.2.3's Host fence rejects `Origin: null` / cross-site requests from isolated origins; the plugin therefore uses the host-supported `webserver/request` hook to take over early only on exact guest-proxy routes whose requests carry the random capability injected into the owning application document. Only the authenticated owning document can renew that capability; guest requests themselves cannot. The client revokes it immediately when the page closes, and abnormal disconnects still expire after at most five idle minutes. Other routes and requests with missing/wrong capabilities continue through the original fence. The sandbox does not enable `allow-same-origin`; pages remain in an opaque origin and cannot reach DSH same-origin storage or APIs.
 
-## 权限与门控
+Pages depending on cross-window sign-in, workers, trusted browser input, or other restricted capabilities may still need the Desktop native sidebar or a local browser. Synthetic Web-sidebar clicks and keys are real page events but are not Chromium trusted input.
 
-- `dsh_browser_restrict` 是防误操作的**软护栏**,不是安全边界:模型可以自行解除白名单。要一个**模型拿工具改不掉**的限制,用设置页「Agent 能做什么」的三个动作开关(它们写在设置文档里,`dsh_browser_*` 工具没有一个会写它),或部署级的 `tool-browser` 配置 `allowedActions`(见 `cordis.patch.yml` 的注释)。
-- **这条边界要说准**:设置走的是本机 HTTP 端点,写入要求带同源 `Origin`(裸 HTTP 客户端因此写不进去),但**同源页面仍然可以写** —— 这是"插件暴露了一个 HTTP 端点"的固有代价,它**不是凭据系统**,面板上的说明也是这么写的。
-- 设置文档**存在但读不懂**(JSON 损坏、写到一半、权限读不到)时,四个**门控**开关(`credentials.allowRead` 与三个动作开关)一律按**关**处理,其余设置取默认值 ——"读不透操作者的意图"不等于"操作者什么都允许"。文件**不存在**(首次运行)仍按默认值。单个门控字段类型不对(`"false"` 字符串、`null`、数字)同样按**关**;门控所在的**小节**整个写成非对象(如 `actions: false`)也按**关**,而不是把里面的每个开关当成"缺席"、各取放行的默认值。
+Nested documents remain constrained by response sandboxing. Because same-origin ancestors cannot be distinguished semantically through `frame-ancestors`, the guest route does not use `frame-ancestors` to forbid all external embedding; the isolation boundary is not a clickjacking guarantee.
 
-## 下载与保存路径
+## Login state and takeover
 
-- `dsh_browser_download` 在页面上下文内 `fetch`(带登录态),受同源/CORS 约束;仅允许 HTTP(S) 目标。
-- `savePath` 必须为**绝对路径**且位于 `downloadDir` 内(默认系统下载目录,自动识别 `Downloads`/`下载`/`下載` 与 `XDG_DOWNLOAD_DIR`,可用 `downloadDir` 覆盖),**不覆盖已存在文件**;`dsh_browser_screenshot` 的 `savePath` 走同一准入门。
-- 单文件上限 **256MB**(流式限流,按 Content-Length 提前拒绝),文件由浏览器子进程直接落盘。下载与截图使用独占的随机临时文件,不会覆盖既有 `.part` 或最终文件;支持硬链接的文件系统原子提交,不支持时用独占复制提交,该回退在进程崩溃时可能留下未完成的新文件。
-- 准入还会解析路径的**真实归属**:`downloadDir` 里的符号链接无法把写入带出目录,悬空链接同样被拒(它读作"名字已被占用",而不是"路径空闲")。
+- Desktop native sidebar and Web proxy each persist site login state under `DSH_HOME`. Sidebars belonging to the same DSH instance share site sign-in, not separated by task; Desktop and Web do not import from each other. Saved session cookies are not given artificial expiry times; explicit sign-out and real expiry still apply. Do not share or upload the state directory.
+- A separate profile for local Chrome / Edge is not the user's personal profile. Only a working personal-browser extension can reuse the latter; fallback CDP sessions do not have the personal browser's login state.
+- Persistent sessions are not `dsh_browser_auth` import/export; that tool remains subject to independent read/write permissions and current-site scope. Export is refused when the URL is unclear rather than broadening scope.
+- CAPTCHA, sliders, sign-in, and other sensitive confirmations are handled by human takeover. The plugin does not bypass site verification or resubmit sensitive actions.
+- Interception recognition is best-effort page-feature detection: non-recognition does not prove there is no interception. `dsh_browser_open` retries once in a new session after a pause only for access-denied classes (403/429/“Access denied”); human verification is left to human takeover; IP/network blocks (such as a datacenter IP being refused) are environment limits and are neither retried nor bypassed — use the alternative public sources listed in the result (site APIs, search results, archives). The new session does not clear cookies in the browser profile.
 
-## 载体行为
+## Screenshots
 
-- **本机 Chrome / Edge 载体**在无显示环境会自动改用 headless。`browser.headless` 仅作用于这个载体:默认 `auto` 是"有显示开窗口,没显示走 headless"。使用 systemd、容器或 SSH 服务器时,应选择已安装的 Chrome / Edge;默认内置 Electron 和桌面侧栏没有接入此设置,不能据此保证无显示启动。修改后重新选择载体或重启 DSH 生效。
+Screenshots and sizing depend on the selected carrier. The Desktop sidebar may return PNG when JPEG is requested; read the returned media type. Full-page screenshots can fail in some software-compositing environments; use viewport screenshots when necessary. The Web guest has no screenshot API; read-only remote preview is not a substitute for carrier screenshots.
 
-  想显式控制时:
+## Permissions and gates
 
-  | 设置 | 行为 |
-  | --- | --- |
-  | `"auto"`(默认) | 有显示 → 窗口;无显示 → headless |
-  | `"headless"` | 强制 headless(服务器 / 截图专用 / CI) |
-  | `"windowed"` | 强制窗口;显示不可用时**直接报错**,而不是悄悄退化 |
+- `dsh_browser_restrict` is a **soft guardrail** against mistakes, not a security boundary: the model can remove the allowlist itself. For a restriction the model cannot change with tools, use the three action switches under “What the Agent can do” in Settings (they are written to the settings document, and no `dsh_browser_*` tool writes it), or deployment-level `tool-browser` configuration `allowedActions` (see the comments in `cordis.patch.yml`).
+- **This boundary must be stated precisely:** settings use a local HTTP endpoint. Writes require a same-origin `Origin` (so a bare HTTP client cannot write), but **same-origin pages still can write** — this is inherent to exposing an HTTP endpoint, **not a credential system**, and the panel says so.
+- When the settings document **exists but cannot be understood** (corrupt JSON, partially written, unreadable permissions), all four **gate** switches (`credentials.allowRead` and the three action switches) are treated as **off**, while other settings use defaults — “the operator's intent cannot be read” does not mean “the operator allowed everything”. A **missing** file (first run) still uses defaults. A gate field with the wrong type (`"false"` string, `null`, number) is likewise **off**; if the entire containing **section** is written as a non-object (such as `actions: false`), it is also **off**, rather than treating every switch inside as absent and taking permissive defaults.
 
-  手写 `true` / `false` 也接受,分别等价于 `headless` / `windowed`。运行中的部署可以用环境变量覆盖设置,不必改文件:`DSH_BROWSER_HEADLESS=1` 强制 headless,`=0` 强制窗口(环境变量优先于设置项)。
+## Downloads and save paths
 
-  headless 启动会自动带上 `--disable-gpu` 与 `--disable-dev-shm-usage`;`--no-sandbox` **只在必要时**加(以 root 运行,或在容器内),并且会在 stderr 明确写出——降低进程隔离这件事必须让人能看见并反对。
+- `dsh_browser_download` permits only HTTP(S) targets and carries the browser session's login state. Embedded and system-browser carriers use `fetch` in a fresh isolated JavaScript world, so the page cannot monkey-patch the download path while Chromium still applies the document's cookies, CORS and referrer policy; the desktop bridge uses Chromium's session network stack directly. Redirect evidence is carried explicitly by the direct-network carrier, and non-HTTP(S) redirects are refused. Isolated-world carriers omit network provenance because service workers and cache can make response bytes browser-mediated rather than server evidence.
+- `savePath` must be an **absolute path** inside `downloadDir` (default: the system Downloads directory, recognizing `Downloads`/`下载`/`下載` and `XDG_DOWNLOAD_DIR`; override with `downloadDir`) and **never overwrites an existing file**; `dsh_browser_screenshot`'s `savePath` uses the same admission gate.
+- The single-file limit is **256MB** (with early refusal by Content-Length). Desktop-bridge downloads stream through an exclusive random temporary file; isolated-world carriers bound each renderer chunk and commit only after the transfer. Downloads and screenshots never overwrite existing `.part` or final files.
+- Admission also resolves a path's **real ownership**: symlinks inside `downloadDir` cannot redirect writes outside the directory, and dangling links are refused (interpreted as “name already occupied”, not “path free”). Final filenames that Windows would silently reinterpret are refused on every platform: trailing dots/spaces, alternate data streams or other Windows-invalid characters, reserved device names, and names whose meaning changes between slash and backslash separator parsing.
 
-- **侧栏载体有前置条件**,不是装上 bridge 就成立。官方侧栏浏览器面板只在**外壳同时满足**两个条件时才是 `<webview>`:
-  1. `preload` 暴露 `dshDesktop.browser`(而不只是 `protocolVersion`);
-  2. 外壳窗口开启 `webviewTag`。
+## Local-browser window mode
 
-  **两个条件缺任一个,面板就是 `<iframe>`** —— 没有 webContents、没有 `getWebContentsId()`、没有 CDP 端点,而本插件的全部工具都建立在 CDP 之上。**DSH Desktop 2.0.17 两者皆无**(`lib/preload.cjs` 只暴露 `protocolVersion`;窗口设置里 `webviewTag: false`),所以那个版本上的侧栏面板不可驱动。
-
-  插件从 0.4.10 起**在接管之前先读面板形态**(面板自己带的 `data-sidebar-browser-frame` 属性),判到 `iframe` 就不接管,直接用自托管载体,并在日志里说明原因。**结果是"能用但多一个窗口",而不是"装完就坏"。**
-
-  0.4.16 适配 rc.5 的嵌套会话标记和无 React fiber 的 webview。列页和关闭仍须能确认请求会话与 tab 身份;归属缺失、身份冲突或未知宿主结构会明确拒绝。**插件更新不会更新外壳或外壳内的 bridge**,使用侧栏需另行备份并重装新版 bridge。
-
-- **侧栏载体不上报"用户操作"事件**:人在那个页面里点击是外壳自己的事件,而 bridge 没有用于回报它的操作。因此依赖该事件的功能(如自定义的接管提示)在桌面端侧栏下不会触发;换到自托管载体则可以。
-- **本机 Chrome / Edge 载体使用插件自己的 profile**:插件用它自己的用户数据目录启动浏览器(`$DSH_HOME/dsh-builtin-browser-host/<chrome|edge>-profile`),所以你日常浏览器里的书签、扩展与登录态**不会自动继承** —— 这是刻意的,避免插件操作与你的个人会话混在一起;登录态是否跨重启保留由 `cookies.persist` 决定。
-- 页面弹窗(`window.open` / `target=_blank`)不再覆盖当前视图:HTTP(S) 弹窗会在同一会话窗口**新开一个标签页**并计入历史,原页面与 opener 上下文保留;非 HTTP(S) 弹窗(空 URL 弹窗承接、`mailto:`、自定义协议)仍**放行原生窗口**,交给系统处理 —— 这类弹窗不纳入会话模型。
-- 自托管浏览器子进程崩溃(或宿主 DSH 重启)后会自动重启;崩溃前已打开的会话在**下一次调用时自动重建** —— 仅页面状态丢失,无需手动 `dsh_browser_reset_session`。`dsh_browser_reset_session` 仍可用于主动重置。
-- 新视图创建前会先有界加载 `about:blank`(3 秒上限,保证视图一存在就有可响应的渲染进程),宿主侧命令另有 20s 有界超时。
-- 子进程 stderr 与退出码/信号落到 `$DSH_HOME/logs/dsh-builtin-browser-host.log`;写之前若该文件已超过 2 MiB,则**丢弃旧内容、只写入一行带时间戳的轮转记录**(形如 `<ISO 时间戳> log rotated: previous content exceeded 2097152 bytes and was discarded`)—— 旧内容就此消失不留副本,但那一行证明"曾发生过轮转",纯 `dsh web` 自托管可据此自助排查崩溃循环。
-
-## 安静模式(`ui.quiet`)
-
-默认关闭。默认契约是"人机共享同一个窗口":每次操作把窗口带到前面,用户能直接看见 agent 在做什么。开启后,自托管的 Electron 载体改成"能操作,但不接管屏幕":
-
-| 操作 | 默认 | 安静模式 |
-| --- | --- | --- |
-| 截图 | 显示 / 还原 / 聚焦窗口,再 `capturePage` | 不碰窗口;窗口不可见时直接走 CDP `Page.captureScreenshot` |
-| 输入(点击 / 输入 / 按键) | `show()` + `moveTop()` + 聚焦 | 最小化则 `restore()`,不可见则 `showInactive()`;不激活应用、不抢键盘焦点、不 `moveTop()` |
-| 标签切换 / 导航 | 同输入,把窗口置前 | 只换窗口内可见的标签,最小化的窗口保持最小化 |
-
-它不是"不显示窗口"。合成输入(CDP `Input.*`)仍需要视图有**显示表面**,Chromium 对没有表面的视图会静默丢弃输入 —— 所以点击/输入可能把最小化的窗口恢复成可见,但不会成为 key window,也不会盖在用户正在用的窗口上。截图和导航没有这个约束,因此是安静模式下完全不动窗口的操作。
-
-边界:
-
-- **只作用于自托管 Electron 载体**(插件的 `host-main` 子进程)。桌面端侧栏由外壳承载,`ui.quiet` 不改变外壳的展示策略;安装版 Chrome / Edge 载体各自管理自己的窗口。
-- 用户主动操作(点工具栏、切标签)不受影响 —— 它们本来就发生在那个窗口里。
-- 窗口完全不可见时,安静模式仍会让它出现在屏幕上(只是不聚焦)。要"连出现都不要",请在截图之外使用非视觉能力(snapshot / a11y / content),它们本来就不需要显示表面。
-
-## 不提供的东西
-
-- **无痕模式(`privateMode`)未实现**:它需要 Electron 的 session 分区能力,属于宿主层,本插件不承诺。
-- **本插件不提供任何浏览器界面**:地址栏、标签条、侧栏面板都不是插件画的。桌面端的浏览器界面是**外壳自带的官方侧栏**,我们只是借它的页面来驱动;自托管载体下画窗口的是插件拉起的那个 Electron 子进程,那是载体本身而非插件 UI。别把"侧栏"或"浏览器列"当成插件能力。
-
-## Electron 运行时
-
-- Electron 包自身在 44+ 使用懒下载。0.4.16 通过**本插件的 `postinstall`**明确准备二进制(约 100MB,需网络);这要求宿主允许构建脚本且下载可用,不保证所有环境自动完成。DSH rc.5 的 pnpm 11.7 `strict-dep-builds` 首次可能需在原生插件管理器批准脚本,插件不会改写 `allowBuilds`。
-- `--ignore-scripts` 或显式跳过下载会保留未下载状态。可在正确 profile 目录运行 `npx --no dsh-browser-install-electron`,它也遵守 `ELECTRON_SKIP_BINARY_DOWNLOAD`;需要下载时先撤销跳过设置。运行时探测仍为纯文件系统操作,不自动下载。离线时可用 `ELECTRON_PATH` 指定预装二进制,详见[用户指南](user-guide.md#准备-electron-二进制)。
-- 0.4.16 的依赖为 `^44.10.0`,锁文件解析到 `44.10.0`,安全最低阈值为 `44.9.1`。**已有且有效的 `ELECTRON_PATH` 优先于这份依赖**,升级插件不会更改该覆盖;旧覆盖可能让实际使用的内核继续停在旧版。侧栏使用的是桌面外壳的内核,也不随插件升级。
+`browser.headless` applies only to standalone Chrome / Edge profiles launched by DSH. Default `auto` chooses windowed or headless from the display environment; `headless` forces headless, and `windowed` requires a display. It does not change Desktop or Web sidebars and does not control personal browsers connected through the extension.

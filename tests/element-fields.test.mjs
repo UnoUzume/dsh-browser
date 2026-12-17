@@ -1,3 +1,4 @@
+import './helpers/register-fixture-compat-probes.mjs'
 // The field table, the schemas and the projections must agree — checked for every tool.
 //
 // WHY THIS FILE EXISTS
@@ -126,7 +127,7 @@ test('every registered tool produces a value its own schema accepts', async () =
   })
 
   const { ctx, tools } = makeContext({ browser })
-  apply(ctx)
+  apply(ctx, { surface: 'tools' })
   assert.ok(tools.size >= 30, `expected the full tool set, got ${tools.size}`)
 
   const failures = []

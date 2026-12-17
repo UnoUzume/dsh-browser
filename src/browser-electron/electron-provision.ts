@@ -1,41 +1,16 @@
-/**
- * Prepare the Electron runtime *when it is needed*, instead of making installation depend on it.
- *
- * Reported as issue #41, from a real plugin-market install of 0.5.2:
- *
- *   [ERR_PNPM_IGNORED_BUILDS] Ignored build scripts: dsh-builtin-browser@0.5.2
- *
- * and, once the build script was allowed:
- *
- *   postinstall: Preparing Electron 44.10.1 … TypeError: fetch failed
- *   postinstall: Electron installation failed (exit 1). … [ELIFECYCLE] Command failed with exit code 1
- *
- * Two defects in one design, and both are about WHERE the download lives:
- *
- * 1. A `postinstall` puts a ~100 MB network download inside package installation. pnpm blocks
- *    install scripts by default (`strict-dep-builds`), so the plugin could not be installed at all
- *    on a default pnpm 11 profile; and if the download fails for any reason the *whole install*
- *    fails, which is a network condition reported as "the plugin is broken".
- * 2. Nothing forced the download to happen at install time. The carrier that needs Electron is one
- *    of four, and on the desktop the sidebar needs none.
- *
- * So installation is offline by construction now, and this module does the work later: on plugin
- * start when the operator explicitly asked for the bundled carrier, and never fatally — a failure
- * here is a log line plus the existing, actionable resolution error that names the command to run.
- *
- * Being non-fatal is the point, not a detail: this runs inside a request-serving process, and a
- * download that hangs must not be able to hold a browser tool call open.
- * @module dsh-browser/browser-electron/electron-provision
- */
+/** Prepare an Electron runtime in the plugin-owned runtime directory (or an explicit external package), never the plugin dependency closure. */
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { dirname, join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 
-import { internals } from './remote-host.js'
+import { internals, managedElectronDir } from './remote-host.ts'
+import { dependencyClosureComplete, ensureElectronWrapperPackage } from '../../scripts/electron-package-bootstrap.mjs'
 
 /** How long a background provision may run before it is abandoned. */
 export const PROVISION_TIMEOUT_MS = 180_000
+
+/** Default Electron package version fetched into the managed runtime directory when none is already installed. */
+export const MANAGED_ELECTRON_VERSION = '44.10.0'
 
 /** What happened, in terms a log line can carry. */
 export interface ProvisionResult {
@@ -91,8 +66,13 @@ function record(result: ProvisionResult): ProvisionResult {
 export interface ProvisionDeps {
   /** Whether a spawnable binary already exists. */
   readonly hasBinary: () => boolean
-  /** The installed electron package's own installer script, or undefined when it is not there. */
+  /** The electron package's own installer script, or undefined when it is not there yet. */
   readonly installerScript: () => string | undefined
+  /**
+   * Optional bootstrap step when `installerScript()` is not on disk yet (e.g. fetching the lightweight
+   * `electron` npm wrapper package into `$DSH_HOME/dsh-builtin-browser-host/electron-runtime`).
+   */
+  readonly bootstrapPackage?: (signal?: AbortSignal) => Promise<{ ok: boolean; detail?: string }>
   /** Runs the installer; resolves to an exit code, or rejects/returns null on failure. */
   readonly run: (script: string, signal?: AbortSignal) => Promise<{ code: number | null; detail?: string }>
   /** Where the outcome goes. */
@@ -120,20 +100,33 @@ export function hasElectronRuntime(): boolean {
   }
 }
 
+/** Resolve the target `electron` package directory: explicit external override, else plugin-managed runtime dir. */
+function targetPackageDir(): string | undefined {
+  const override = process.env.DSH_BROWSER_ELECTRON_PACKAGE
+  if (override !== undefined) {
+    if (!override || !isAbsolute(override)) return undefined
+    return override
+  }
+  return join(managedElectronDir(), 'node_modules', 'electron')
+}
+
 /**
- * The installed electron package's installer script.
- *
- * `require.resolve('electron/package.json')` is used rather than `require('electron')`: inside an
- * Electron main process that module name is the built-in API, and requiring the package would
- * download the binary as a side effect of asking about it.
- * @returns the path to the dependency's own install script, or undefined.
+ * @returns the electron package's `install.js` path when present and valid, or undefined.
  */
 function electronInstallerScript(): string | undefined {
   try {
-    const require = createRequire(import.meta.url)
-    const manifestPath = require.resolve('electron/package.json')
-    const script = join(dirname(manifestPath), 'install.js')
-    return existsSync(script) ? script : undefined
+    const directory = targetPackageDir()
+    if (!directory) return undefined
+    const metadata = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')) as { name?: unknown }
+    if (metadata.name !== 'electron') return undefined
+    const script = join(directory, 'install.js')
+    if (!existsSync(script)) return undefined
+    // A wrapper left by the old partial move has install.js but none of the dependencies that
+    // script requires. Treat it as not bootstrapped so the managed package is fetched again instead
+    // of rerunning an installer that cannot even resolve @electron/get. External override packages
+    // are the operator's responsibility and keep their own visible failure.
+    if (process.env.DSH_BROWSER_ELECTRON_PACKAGE === undefined && !dependencyClosureComplete(directory, managedElectronDir())) return undefined
+    return script
   } catch {
     return undefined
   }
@@ -142,11 +135,37 @@ function electronInstallerScript(): string | undefined {
 /** The Electron version the installed package asks for, for a log line that names the download. */
 function electronVersion(): string {
   try {
-    const require = createRequire(import.meta.url)
-    const manifest = JSON.parse(readFileSync(require.resolve('electron/package.json'), 'utf8')) as { version?: unknown }
-    return typeof manifest.version === 'string' ? manifest.version : 'unknown'
+    const directory = targetPackageDir()
+    if (!directory) return MANAGED_ELECTRON_VERSION
+    const manifest = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')) as { version?: unknown }
+    return typeof manifest.version === 'string' ? manifest.version : MANAGED_ELECTRON_VERSION
   } catch {
-    return 'unknown'
+    return MANAGED_ELECTRON_VERSION
+  }
+}
+
+
+/**
+ * Fetch the lightweight `electron` wrapper into the managed runtime directory so its `install.js`
+ * can subsequently download the platform binary with full mirror/proxy support. The package manager
+ * is transport detail owned by the shared bootstrap: DSH Desktop may ship pnpm without npm.
+ */
+async function bootstrapManagedPackage(signal?: AbortSignal): Promise<{ ok: boolean; detail?: string }> {
+  if (process.env.DSH_BROWSER_ELECTRON_PACKAGE !== undefined) {
+    return { ok: false, detail: 'DSH_BROWSER_ELECTRON_PACKAGE is set; provide an existing absolute electron package directory' }
+  }
+  const runtimeDir = managedElectronDir()
+  const targetPkg = join(runtimeDir, 'node_modules', 'electron')
+  if (existsSync(join(targetPkg, 'install.js')) && dependencyClosureComplete(targetPkg, runtimeDir)) return { ok: true }
+  try {
+    await ensureElectronWrapperPackage({
+      runtimeDir,
+      version: process.env.DSH_BROWSER_ELECTRON_VERSION || MANAGED_ELECTRON_VERSION,
+      signal,
+    })
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, detail: error instanceof Error ? error.message : String(error) }
   }
 }
 
@@ -157,14 +176,17 @@ export function defaultDeps(log: (message: string) => void = () => {}): Provisio
   return {
     hasBinary: hasElectronRuntime,
     installerScript: electronInstallerScript,
+    bootstrapPackage: bootstrapManagedPackage,
     run: (script, signal) => {
       if (runningInstaller !== undefined) return runningInstaller
       const run = new Promise<{ code: number | null; detail?: string }>(resolve => {
         const child = spawn(process.execPath, [script], {
           env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-          stdio: ['ignore', 'ignore', 'ignore'],
+          stdio: ['ignore', 'ignore', 'pipe'],
           windowsHide: true,
         })
+        let stderr = ''
+        child.stderr?.on('data', chunk => { stderr = (stderr + String(chunk)).slice(-2048) })
         let failure: string | undefined
         const abort = (): void => { child.kill('SIGKILL') }
         signal?.addEventListener('abort', abort, { once: true })
@@ -172,7 +194,7 @@ export function defaultDeps(log: (message: string) => void = () => {}): Provisio
         child.once('error', error => { failure = String(error) })
         child.once('close', code => {
           signal?.removeEventListener('abort', abort)
-          resolve({ code, detail: failure })
+          resolve({ code, detail: failure ?? (stderr.trim() || undefined) })
         })
       })
       runningInstaller = run
@@ -198,12 +220,6 @@ export function defaultDeps(log: (message: string) => void = () => {}): Provisio
 export async function ensureElectronRuntime(deps: ProvisionDeps = defaultDeps()): Promise<ProvisionResult> {
   if (deps.hasBinary()) return record({ status: 'present', detail: 'an Electron runtime is already available' })
   if (deps.skip()) return record({ status: 'skipped', detail: 'ELECTRON_SKIP_BINARY_DOWNLOAD is set' })
-  const script = deps.installerScript()
-  if (script === undefined) {
-    return record({ status: 'failed', detail: 'the installed electron package has no install.js; reinstall the plugin in this profile' })
-  }
-  // Resolve the installed Electron version once: each call re-runs createRequire,
-  // require.resolve and a synchronous package.json read + parse.
   const version = electronVersion()
   latest = {
     state: 'preparing',
@@ -231,7 +247,21 @@ export async function ensureElectronRuntime(deps: ProvisionDeps = defaultDeps())
   })
   let outcome: { code: number | null; detail?: string }
   try {
-    outcome = await Promise.race([deps.run(script, controller.signal), timeout])
+    outcome = await Promise.race([
+      (async (): Promise<{ code: number | null; detail?: string }> => {
+        let script = deps.installerScript()
+        if (script === undefined && deps.bootstrapPackage !== undefined) {
+          const boot = await deps.bootstrapPackage(controller.signal)
+          if (!boot.ok) return { code: 1, detail: boot.detail ?? 'could not fetch electron package' }
+          script = deps.installerScript()
+        }
+        if (script === undefined) {
+          return { code: 1, detail: 'the installed electron package has no install.js; retry from Settings → Browser → Readiness or run `npx --no dsh-browser-install-electron`' }
+        }
+        return await deps.run(script, controller.signal)
+      })(),
+      timeout,
+    ])
   } catch (error) {
     return record({ status: 'failed', detail: `the download failed: ${String(error)}` })
   } finally {

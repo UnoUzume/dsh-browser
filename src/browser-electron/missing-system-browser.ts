@@ -18,8 +18,8 @@
  * `available()` reports true on purpose. Reporting false would make the provider pick
  * a different carrier and hide the problem again, which is exactly the bug.
  */
-import type { ElectronBrowserViewHost, ElectronViewHandle } from './provider.js'
-import type { BrowserChannel } from './system-browser.js'
+import type { ElectronBrowserViewHost, ElectronViewHandle } from './provider.ts'
+import type { BrowserChannel } from './system-browser.ts'
 
 /**
  * How each product is named in the message, and what to install.
@@ -42,10 +42,10 @@ const PRODUCT: Record<string, { label: string; install: string; variable: string
 
 /** How the setting is named to the user. */
 const SETTING_LABEL: Record<string, string> = {
-  chrome: '本机 Chrome / installed Chrome',
-  edge: '本机 Edge / installed Edge',
-  auto: '自动 / automatic',
-  bundled: '内置 / bundled',
+  chrome: 'installed Chrome',
+  edge: 'installed Edge',
+  auto: 'automatic',
+  bundled: 'bundled',
 }
 
 /**
@@ -55,11 +55,12 @@ const SETTING_LABEL: Record<string, string> = {
  * requested, where the plugin looked, and the three concrete ways to resolve it.
  */
 export class MissingSystemBrowserHost implements ElectronBrowserViewHost {
-  /**
-   * @param kind - the browser the user asked for.
-   * @param searched - the names and locations that were checked, for the report.
-   */
-  constructor(private readonly kind: Exclude<BrowserChannel, 'bundled' | 'auto'>, private readonly searched: readonly string[]) {}
+  private readonly kind: Exclude<BrowserChannel, 'bundled' | 'auto'>
+  private readonly searched: readonly string[]
+  constructor(kind: Exclude<BrowserChannel, 'bundled' | 'auto'>, searched: readonly string[]) {
+    this.kind = kind
+    this.searched = searched
+  }
 
   /** @returns always true: see the module comment — reporting false would hide this. */
   available(): boolean {
@@ -86,7 +87,7 @@ export class MissingSystemBrowserHost implements ElectronBrowserViewHost {
       `To fix it, any ONE of these is enough:`,
       `  1. ${product.install}, then restart DSH;`,
       `  2. point ${product.variable} at its executable;`,
-      `  3. set the browser carrier back to "内置 / bundled" (or "自动 / automatic" to let it`,
+      `  3. set the browser carrier back to "bundled" (or "automatic" to let it`,
       `     fall back on its own next time).`,
     ].join('\n')
   }

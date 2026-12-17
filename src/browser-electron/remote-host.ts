@@ -1,10 +1,9 @@
+import { BROWSER_PROFILE_DIR, LOOPBACK_IPV4 } from '../../assets/browser-policy.mjs'
 /**
- * Self-hosted Electron browser host (parent side): an
+ * Standalone Electron browser host (internal, not a package export): an
  * {@link ElectronBrowserViewHost} implementation that spawns the plugin's own
  * Electron child process (host-main.js) and drives it over line-delimited
- * JSON-RPC on a loopback TCP socket. This is what makes the plugin work on
- * surfaces without a desktop shell's electronViewHost (plain dsh web):
- * installing the plugin is enough — the browser window appears on first use.
+ * JSON-RPC on a loopback TCP socket.
  *
  * Protocol (one JSON object per line, both directions):
  *   -> { id, op: 'createView' } | { id, op: 'destroyView', viewId } |
@@ -28,752 +27,51 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process'
-import { appendFileSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
-import { randomBytes } from 'node:crypto'
+import { appendFileSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { existsSync, readFileSync, readdirSync, readlinkSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { createServer, type Server, type Socket } from 'node:net'
-import { withTimeoutShared } from './timing.js'
+import { withTimeoutShared } from './timing.ts'
+import { browserHostLogPath, dshHome } from '../host/paths.ts'
 import { fileURLToPath } from 'node:url'
-import type { BrowserUserAction, ElectronBrowserViewHost, ElectronViewHandle, PresentOptions, ScreenshotOptions } from './provider.js'
-import type { ExportedCookie } from '../browser/types.js'
-
-/** How long to wait for the child to signal readiness before failing. */
-const READY_TIMEOUT_MS = 20_000
+import type { BrowserUserAction, CommandOptions, ElectronBrowserViewHost, ElectronViewHandle, PresentOptions, ScreenshotOptions } from './provider.ts'
+import type { BrowserDownloadNetworkEvidence, ExportedCookie } from '../browser/types.ts'
+import { readTabHandle, tabWireId, type BrowserTabWireId } from '../browser/handles.ts'
+import { electronPathInternals, resolveElectronPath } from './electron-paths.ts'
+import { appendHostLog, ElectronChildClient, HostGoneError, hostStamp, READY_TIMEOUT_MS } from './remote-child-client.ts'
+import type { CdpNetworkHistoryEntry } from './cdp-network-buffer.ts'
+export { managedElectronDir } from './electron-paths.ts'
 
 /** Budget for the present/barrier round-trips (see presentView). */
 const PRESENT_TIMEOUT_MS = 10_000
 
-/** Safety cap on a single RPC reply line (base64 downloads are the big ones). */
-const MAX_RPC_BUFFER_BYTES = 512 * 1024 * 1024
-
-/**
- * Locate a SPAWNABLE Electron binary — one that runs a script given as an
- * argument, i.e. a BARE electron, never a packaged app executable:
- *   0. ELECTRON_PATH (explicit override — user intent beats auto-discovery),
- *   1. the plugin's own electron package (a real dependency since 0.1.18),
- *      found by a pure filesystem walk — never require(), whose semantics
- *      differ inside an Electron main process (there it is the built-in API
- *      module, not the npm package) and which would trigger electron 44+'s
- *      lazy binary download;
- *   2. every DSH install anchor (electron installed separately, e.g.
- *      `dsh plugin add electron` into the profile or a global prefix),
- *      choosing the NEWEST version found. Older Electron releases (e.g.
- *      33.x) have a compositor defect that intermittently breaks page
- *      capture, so prefer the newest binary available in the environment,
- *   3. the current process, when it IS a bare Electron (dev hosts, e.g.
- *      `electron .`): reuse the host binary. Packaged app executables
- *      (resources/app.asar beside the exe) are never reused — they ignore
- *      the script argument and launch the app itself, typically exiting
- *      immediately via the single-instance lock, which is exactly the
- *      "browser host exited (code=0)" failure on DSH Desktop;
- *   4. last resort: the process ancestry, for hosts that run this plugin in a
- *      child Node process of their own bare-Electron main process.
- * @returns the path to the Electron executable.
- */
-/** The discovery inputs {@link resolveElectronPathImpl} selects over, injectable for tests. */
-interface ElectronPathInputs {
-  /** ELECTRON_PATH (may be unset, empty, or pointing at a missing file). */
-  readonly override: string | undefined
-  /** True when running inside an Electron main process. */
-  readonly inElectron: boolean
-  /** process.execPath (candidate for in-process host reuse). */
-  readonly execPath: string
-  /** The plugin's own electron package probe (bundled). */
-  readonly bundled: () => string | undefined
-  /** The DSH install-anchor probe. */
-  readonly anchored: () => string | undefined
-  /** The process-ancestry probe (last resort). */
-  readonly ancestry: () => string | undefined
-}
-
-function resolveElectronPath(): string {
-  return resolveElectronPathImpl({
-    override: process.env.ELECTRON_PATH,
-    inElectron: typeof process.versions.electron === 'string',
-    execPath: process.execPath,
-    bundled: bundledElectronBinary,
-    anchored: anchoredElectronBinary,
-    ancestry: hostElectronViaProcessTree,
-  })
-}
-
-/**
- * Pure selection over the discovery probes, in order:
- *   0. override (user intent) → 1. bundled package → 2. anchors (newest) →
- *   3. in-process BARE host → 4. process ancestry → throw.
- * Packaged app executables are never reused (steps 3/4 skip them).
- */
-function resolveElectronPathImpl(inputs: ElectronPathInputs): string {
-  // 0. Explicit override first: a user-set ELECTRON_PATH is a deliberate
-  //    choice and must beat every auto-discovery (including the bundled
-  //    package) — auto-discovery is a fallback, not an override.
-  const override = inputs.override
-  if (typeof override === 'string' && override.length > 0 && existsSync(override)) return override
-  // 1. The plugin's own electron package (filesystem probe). Never require():
-  //    inside an Electron main process require('electron') is the built-in
-  //    API module, not the npm package, and electron 44+ downloads its binary
-  //    on first require — probing must stay side-effect free (available()
-  //    would otherwise block DSH startup on the download).
-  const bundled = inputs.bundled()
-  if (bundled !== undefined) return bundled
-  // 2. DSH install anchors, newest wins. (The plugin's own tree — plain and
-  //    pnpm store layouts — was already scanned in step 1; the anchors cover
-  //    electron installed separately, e.g. `dsh plugin add electron` into the
-  //    profile or a global prefix.)
-  const anchored = inputs.anchored()
-  if (anchored !== undefined) return anchored
-  // 3. The current process IS a bare Electron (dev hosts, e.g. `electron .`):
-  //    reuse the host binary — it cannot be missing because we are running on
-  //    it. A PACKAGED app executable (resources/app.asar beside it, e.g. DSH
-  //    Desktop.exe) is NOT spawnable as bare electron: it ignores the script
-  //    argument, launches the app itself, and typically exits immediately
-  //    (single-instance lock) — so it is never reused.
-  if (inputs.inElectron) {
-    const exe = inputs.execPath
-    if (typeof exe === 'string' && exe.length > 0 && existsSync(exe) && isBareElectron(exe)) return exe
-  }
-  // 4. Last resort for bare-Electron hosts: walk the process ancestry (the
-  //    plugin may run in a child Node process of an Electron main process).
-  const hostExe = inputs.ancestry()
-  if (hostExe !== undefined) return hostExe
-  throw new Error(
-    'dsh-builtin-browser: cannot locate a spawnable Electron binary. ' +
-    'The electron package ships with the plugin and its binary is downloaded on first use, not at install time ' +
-    '(issue #41: an install-time download made default profiles refuse the plugin). The plugin prepares it ' +
-    'automatically when the bundled carrier is selected, so right after an install this can mean the ' +
-    'download is still running: Settings → Browser → Readiness shows that state and can retry it. To do it ' +
-    'by hand instead, run `npx --no dsh-browser-install-electron` in the profile that installed the ' +
-    'plugin, then retry. Alternatively set ELECTRON_PATH to an electron executable. Note: the host\'s own ' +
-    'executable cannot be reused when it is a packaged Electron app (e.g. DSH Desktop.exe) — only a real ' +
-    'electron binary can be spawned.',
-  )
-}
-
-/** DSH install anchors: electron installed separately (profile / global prefix), newest wins. */
-function anchoredElectronBinary(): string | undefined {
-  const require = createRequire(import.meta.url)
-  const candidates: Array<{ version: string; path: string }> = []
-  const add = (version: string, path: string | undefined): void => {
-    if (path !== undefined) candidates.push({ version, path })
-  }
-  const anchors: string[] = []
-  const globalPrefix = process.env.npm_config_prefix ?? process.env.PREFIX
-  if (globalPrefix !== undefined) {
-    anchors.push(join(globalPrefix, 'node_modules'))
-    anchors.push(join(globalPrefix, 'node_modules', '@deepseek-ai', 'dsh', 'node_modules'))
-  }
-  if (process.env.DSH_HOME !== undefined) {
-    anchors.push(join(process.env.DSH_HOME, 'profiles', 'node_modules'))
-  }
-  for (const anchor of anchors) {
-    try {
-      const resolved: unknown = require.resolve('electron', { paths: [anchor] })
-      // Inside an Electron main process resolve('electron') yields the
-      // built-in module NAME (not a path) — requiring an absolute path keeps
-      // electronExeBeside from probing cwd-relative garbage like ./dist/.
-      if (typeof resolved === 'string' && resolved.length > 0 && isAbsolute(resolved)) {
-        add(versionOf(resolved), electronExeBeside(resolved))
-      }
-    } catch {
-      // continue probing
-    }
-  }
-  return pickNewest(candidates)
-}
-
-/**
- * The plugin's own electron package binary, found by a pure filesystem walk
- * (never require(), whose semantics differ inside an Electron main process —
- * there `require('electron')` is the built-in API module, not the npm package
- * — and which would trigger electron 44+'s lazy binary download when the dist
- * is missing). Checks every `node_modules/electron` above this module,
- * including pnpm virtual-store layouts, and returns the NEWEST ready binary.
- * Scan ONLY the plugin's own install tree: never cwd or the executable's
- * directory, which can sit inside an unrelated project whose node_modules may
- * hold a different electron (executing the newest random binary in the
- * filesystem is a supply-chain hazard with no benefit).
- */
-function bundledElectronBinary(): string | undefined {
-  const candidates: Array<{ version: string; path: string }> = []
-  const consider = (pkgRoot: string, versionHint: string): void => {
-    const exe = electronDistExe(pkgRoot)
-    if (exe !== undefined) candidates.push({ version: versionHint || pkgVersion(pkgRoot), path: exe })
-  }
-  let dir = fileURLToPath(new URL('.', import.meta.url))
-  for (let depth = 0; depth < 8; depth++) {
-    // Plain (npm/yarn, hoisted) layout: <ancestor>/node_modules/electron.
-    const plain = join(dir, 'node_modules', 'electron')
-    if (existsSync(join(plain, 'package.json'))) consider(plain, '')
-    // pnpm layout: <ancestor>/node_modules/.pnpm or <ancestor>/.pnpm, with
-    // electron@<version>/node_modules/electron entries.
-    for (const storeRoot of [join(dir, 'node_modules', '.pnpm'), join(dir, '.pnpm')]) {
-      if (!existsSync(storeRoot)) continue
-      for (const entry of readdirSync(storeRoot)) {
-        if (!entry.startsWith('electron@')) continue
-        const pkg = join(storeRoot, entry, 'node_modules', 'electron')
-        // Strip pnpm's peer-dependency suffix (electron@44.0.0_@types+node@22).
-        if (existsSync(join(pkg, 'package.json'))) consider(pkg, entry.slice('electron@'.length).split('_')[0])
-      }
-    }
-    const parent = join(dir, '..')
-    if (parent === dir) break
-    dir = parent
-  }
-  return pickNewest(candidates)
-}
-
-/** The electron version from a package root's package.json, or '0.0.0'. */
-function pkgVersion(pkgRoot: string): string {
-  try {
-    const pkg = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8')) as { version?: unknown }
-    return typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : '0.0.0'
-  } catch {
-    return '0.0.0'
-  }
-}
-
-/** The highest-versioned candidate's path, or undefined when none. */
-function pickNewest(candidates: Array<{ version: string; path: string }>): string | undefined {
-  let best: { version: string; path: string } | undefined
-  for (const c of candidates) {
-    if (best === undefined || compareVersions(c.version, best.version) > 0) best = c
-  }
-  return best?.path
-}
-
-/**
- * Last-resort Electron discovery: walk this process's ancestry looking for a
- * parent process whose executable is a BARE Electron binary (only bare
- * electron can be spawned with a script argument). Covers hosts that run the
- * plugin in a child Node process of their own Electron main process: the host
- * binary is already on disk and running, so reusing it needs no extra
- * install. Filesystem-only on POSIX (/proc); on Windows a best-effort
- * PowerShell CIM query is used — this path only runs when every other lookup
- * failed, so its latency never touches the happy path, and a
- * missing/blocked powershell simply yields nothing.
- */
-function hostElectronViaProcessTree(): string | undefined {
-  let pid: number | undefined = process.ppid
-  for (let depth = 0; depth < 6 && pid !== undefined && pid > 1; depth++) {
-    const exe = processExecutable(pid)
-    if (exe !== undefined && isBareElectron(exe)) return exe
-    pid = processParent(pid)
-  }
-  return undefined
-}
-
-/** One scalar property of a Windows process, read through CIM. */
-function cimQuery(pid: number, property: 'ExecutablePath' | 'ParentProcessId'): string {
-  const out = execFileSync('powershell.exe', [
-    '-NoProfile', '-NonInteractive', '-Command',
-    `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").${property}`,
-  ], { encoding: 'utf8', windowsHide: true, timeout: 3000 })
-  return out.trim().split(/\r?\n/)[0] ?? ''
-}
-
-/** The executable path of a running process, or undefined when unknown. */
-function processExecutable(pid: number): string | undefined {
-  try {
-    if (process.platform === 'win32') {
-      const line = cimQuery(pid, 'ExecutablePath')
-      return line.length > 0 ? line : undefined
-    }
-    const exe = readlinkSync(`/proc/${pid}/exe`)
-    return exe.length > 0 ? exe : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/** The parent pid of a running process, or undefined when unknown. */
-function processParent(pid: number): number | undefined {
-  try {
-    if (process.platform === 'win32') {
-      const n = Number(cimQuery(pid, 'ParentProcessId'))
-      return Number.isInteger(n) && n > 1 ? n : undefined
-    }
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
-    // Format: pid (comm) state ppid ... — comm is parenthesized and may
-    // itself contain spaces/parens, so parse from the LAST ')'; ppid is the
-    // second field after it.
-    const fields = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/)
-    const n = Number(fields[1])
-    return Number.isInteger(n) && n > 1 ? n : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * True when the given executable is an Electron binary. The name match
- * covers dev binaries (electron, electron.exe); the resources marker covers
- * packaged apps whose exe carries the product name (e.g. "DSH Desktop.exe") —
- * every Electron distribution ships `resources/electron.asar`,
- * `resources/app.asar`, or `resources/default_app.asar` beside the binary.
- */
-function isElectronBinary(exe: string): boolean {
-  if (basename(exe).toLowerCase().includes('electron')) return true
-  const resources = join(dirname(exe), 'resources')
-  return existsSync(join(resources, 'electron.asar'))
-    || existsSync(join(resources, 'app.asar'))
-    || existsSync(join(resources, 'default_app.asar'))
-}
-
-/**
- * True when the executable is a BARE (unpackaged) Electron that can be
- * spawned with a script argument (`exe script.js --rpc-port N`). Packaged
- * apps carry their code inside a resources dir (`app.asar`, or an unpacked
- * `app` dir) and are NOT spawnable as bare electron: they ignore the script
- * argument and launch the app itself, typically exiting immediately via the
- * single-instance lock — spawning e.g. DSH Desktop.exe is exactly the
- * "browser host exited (code=0)" failure. A portable single-file build (no
- * resources dir at all) likewise cannot run a script argument.
- */
-function isBareElectron(exe: string): boolean {
-  const dir = dirname(exe)
-  // Windows/Linux keep resources beside the binary; macOS app bundles keep
-  // them in Contents/Resources, one level above the binary's MacOS dir.
-  const resourcesList = process.platform === 'darwin'
-    ? [join(dir, '..', 'Resources'), join(dir, 'resources')]
-    : [join(dir, 'resources')]
-  for (const resources of resourcesList) {
-    if (existsSync(join(resources, 'app.asar')) || existsSync(join(resources, 'app'))) return false
-  }
-  // A real electron always ships a resources dir somewhere; requiring one
-  // keeps every not-actually-spawnable layout out.
-  if (!resourcesList.some(p => existsSync(p))) return false
-  return isElectronBinary(exe)
-}
-
-/** Extract an electron version like "43.4.0" from a path containing it. */
-function versionOf(path: string): string {
-  const match = /electron@(\d+\.\d+\.\d+)/.exec(path)
-  return match?.[1] ?? '0.0.0'
-}
-
-/** Compare dotted numeric versions; higher wins. */
-function compareVersions(a: string, b: string): number {
-  const pa = a.split('.').map(n => Number(n) || 0)
-  const pb = b.split('.').map(n => Number(n) || 0)
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0)
-    if (d !== 0) return d
-  }
-  return 0
-}
-
-/** Candidate executable layouts used by the Electron npm package on one platform. */
-function electronDistCandidates(pkgRoot: string, platform: NodeJS.Platform = process.platform): string[] {
-  // macOS keeps the runnable binary inside the Electron.app bundle; unlike
-  // Windows/Linux there is no dist/electron(.exe) sibling to probe.
-  if (platform === 'darwin') {
-    return [join(pkgRoot, 'dist', 'Electron.app', 'Contents', 'MacOS', 'Electron')]
-  }
-  return [
-    join(pkgRoot, 'dist', 'electron.exe'),
-    join(pkgRoot, 'dist', 'electron'),
-  ]
-}
-
-/** From an electron package entry file, find the dist executable beside it. */
-function electronExeBeside(entry: string, platform: NodeJS.Platform = process.platform): string | undefined {
-  const packageRoots = [dirname(entry), join(dirname(entry), '..')]
-  for (const packageRoot of packageRoots) {
-    const candidate = electronDistExe(packageRoot, platform)
-    if (candidate !== undefined) return candidate
-  }
-  return undefined
-}
-
-/** From an electron package root, find its dist executable. */
-function electronDistExe(pkgRoot: string, platform: NodeJS.Platform = process.platform): string | undefined {
-  for (const candidate of electronDistCandidates(pkgRoot, platform)) {
-    if (existsSync(candidate)) return candidate
-  }
-  return undefined
-}
-
-/** One RPC round-trip with the child. */
-interface Pending {
-  resolve(result: unknown): void
-  reject(err: Error): void
-}
-
-/**
- * Thrown whenever the browser host (the Electron child) is gone — it exited,
- * failed to start, or its RPC connection dropped. Operations against a dead
- * host can never succeed, so the view layer treats this as "rebuild against a
- * fresh host" instead of a page-level error. Kept module-private: callers
- * observe the behavior (auto-restart), not the class.
- */
-class HostGoneError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'HostGoneError'
-  }
-}
-
-/**
- * Line-delimited JSON-RPC client over a local TCP socket. Electron's main
- * process on Windows does not receive piped stdin, so the parent listens on a
- * loopback port and passes it to the child via `--rpc-port`; the child
- * connects back and speaks the same one-JSON-per-line protocol.
- */
-class ElectronChildClient {
-  private readonly child: import('node:child_process').ChildProcessWithoutNullStreams
-  private readonly pending = new Map<number, Pending>()
-  private nextId = 1
-  private buffer = ''
-  private socket: import('node:net').Socket | undefined
-  private connected = false
-  private outbox: string[] = []
-  /** Set once the child has exited; further calls fail fast instead of queueing. */
-  private dead = false
-  /**
-   * True until the first message proves the child knows the spawn token.
-   * Commands are queued (not written) until then, so a spoofed socket never
-   * sees any traffic.
-   */
-  private awaitingHello = true
-  private helloTimer: ReturnType<typeof setTimeout> | undefined
-
-  constructor(
-    private readonly hostMainPath: string,
-    private readonly port: number,
-    private readonly token: string,
-    private readonly onExit?: () => void,
-    private readonly onUserAction?: (action: BrowserUserAction) => void,
-    /**
-     * Called when the human closes a browser window. The session it showed is
-     * over: the provider releases it, while history and login state stay on disk
-     * so the next open is a clean session rather than a resurrected one.
-     */
-    private readonly onViewClosed?: (windowId: string) => void,
-    /** Test seam: the executable to spawn instead of the resolved Electron
-     *  binary. Absent -> resolveElectronPath() (production behavior). */
-    private readonly executable?: string,
-  ) {
-    const electron = this.executable ?? resolveElectronPath()
-    const source = this.executable !== undefined
-      ? 'provided'
-      : electron === process.env.ELECTRON_PATH ? 'ELECTRON_PATH' : 'auto'
-    // Record what is about to be spawned — with existence checks — BEFORE the
-    // attempt. When Electron cannot load the app entry it exits 1 with EMPTY
-    // stderr, and that signature is otherwise indistinguishable from a missing
-    // binary: writing both paths (and whether they exist) in advance is what
-    // turns the next occurrence into a named cause instead of a guess.
-    process.stderr.write(`[dsh-browser host] spawning electron: ${electron} source=${source}\n`)
-    appendHostLog(
-      `${hostStamp()} spawning: electron=${electron} (exists=${String(existsSync(electron))})`
-      + ` source=${source}`
-      + ` hostMain=${this.hostMainPath} (exists=${String(existsSync(this.hostMainPath))})`
-      + ` port=${String(this.port)}\n`,
-    )
-    // ELECTRON_RUN_AS_NODE (even an empty string) makes Electron run as plain
-    // Node, breaking require('electron'); NODE_OPTIONS can inject flags that
-    // break the child. Rebuild the env without either.
-    const env: Record<string, string | undefined> = { ...process.env }
-    delete env.ELECTRON_RUN_AS_NODE
-    delete env.NODE_OPTIONS
-    // Windows GUI-subsystem processes (Electron included) never receive piped
-    // stdin, so the token written below is silently lost there. Pass it as an
-    // environment variable too (hidden from the process-listing tools that
-    // expose argv, and preferred over stdin only when stdin cannot deliver):
-    // the child reads env only as a fallback after stdin yields nothing.
-    env.DSH_BROWSER_RPC_TOKEN = token
-    this.child = spawn(electron, [hostMainPath, '--rpc-port', String(port)], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: false,
-      env,
-    })
-    this.child.stderr.setEncoding('utf8')
-    this.child.stderr.on('data', chunk => {
-      // Diagnostics only; never parse stderr as protocol. Mirror to a log file
-      // as well: under a plain `dsh web` self-host these lines only ever reach
-      // the DSH process's stderr, so a host that crashes in a restart loop left
-      // the user with a string of timeouts and no stack to act on.
-      const text = String(chunk)
-      process.stderr.write(`[dsh-browser host] ${text}`)
-      appendHostLog(text)
-    })
-    // Send the spawn token over stdin (first line). The child reads it from
-    // stdin instead of argv so the token is never visible in the process
-    // listing (WMI / Process Explorer / /proc/*). After writing, close stdin
-    // so the child knows the token has been fully delivered.
-    this.child.stdin?.write(token + '\n')
-    this.child.stdin?.end()
-    // A failed spawn (bad/corrupt binary) emits 'error' — without a listener
-    // that would crash the whole DSH process.
-    this.child.on('error', error => {
-      const line = `${hostStamp()} spawn error: ${String(error)} electron=${electron} hostMain=${this.hostMainPath}`
-      process.stderr.write(`[dsh-browser host] ${line}\n`)
-      appendHostLog(`${line}\n`)
-      // The cached availability answer is retired by `onExit` below, which this reaches
-      // through fail(): the decision needs the host's view of what is on disk, not the
-      // client's.
-      this.fail(new Error(`dsh-builtin-browser: browser host failed to start: ${String(error)}`))
-    })
-    this.child.on('exit', (code, signal) => {
-      // The exit code/signal is the other half of a crash report; without it a
-      // restart loop is indistinguishable from a clean stop. The timestamp, pid
-      // and both paths are what turn a bare `code=1` into a diagnosis: Electron
-      // exits 1 with empty stderr precisely when it cannot load the app entry,
-      // so the dated `exists=` line written at spawn is the other half.
-      const entryExists = existsSync(this.hostMainPath)
-      const line = `${hostStamp()} browser host exited (code=${String(code)} signal=${String(signal)})`
-        + ` pid=${String(this.child?.pid)} electron=${electron} hostMain=${this.hostMainPath}`
-        + ` entryExists=${String(entryExists)}`
-        // Comparing this with the `exists=` recorded at spawn is the whole
-        // diagnosis: present at spawn and absent now means the installation was
-        // replaced underneath a running host, which is exactly how Electron ends
-        // up unable to load the app entry and exits 1 with empty stderr.
-        + (entryExists ? '' : ' [entry script missing at exit]')
-      appendHostLog(`${line}\n`)
-      this.fail(new Error(`dsh-builtin-browser: ${line}`))
-    })
-  }
-
-  /**
-   * Drop the escalation kill once there is nothing left for it to target.
-   *
-   * Called on the paths where the child is known to be gone — after an observed exit, and on
-   * release. It is deliberately NOT called from `fail()`: a dead socket says nothing about the
-   * process on the other end, and the timer exists for exactly the case where the child ignores
-   * the socket closing. Clearing it there disarmed the only escalation there was, which is how
-   * a child that ignored its socket could outlive dispose() and keep holding the profile.
-   */
-  private clearKillGrace(): void {
-    if (this.killGraceTimer === undefined) return
-    clearTimeout(this.killGraceTimer)
-    this.killGraceTimer = undefined
-  }
-
-  /** Drop the "did not authenticate" deadline once it can no longer be meaningful. */
-  private clearHelloTimer(): void {
-    if (this.helloTimer === undefined) return
-    clearTimeout(this.helloTimer)
-    this.helloTimer = undefined
-  }
-
-  /** Reject everything in flight, mark the client dead, and notify the host. */
-  private fail(err: Error): void {
-    if (this.dead) return
-    this.dead = true
-    this.connected = false
-    // The authentication deadline outlives the socket it was armed for otherwise: it is
-    // keyed on `awaitingHello` alone, so a client that already failed on some other path
-    // kept a live timer until it fired (harmless, but it is a dangling timer in a process
-    // that may be shutting down).
-    this.clearHelloTimer()
-    // NOT clearKillGrace(): this path runs when the SOCKET died, which says nothing about
-    // whether the process did. Clearing the escalation here disarmed it for exactly the case it
-    // exists for — a child that ignores its socket closing — so dispose() could return with the
-    // child still running and still holding the profile. The timer clears itself when the child
-    // exits, and `kill()` replaces it on an explicit release.
-    // Tag every failure as "host gone" so the view layer can tell a dead host
-    // apart from a page-level error and rebuild against a fresh child.
-    const wrapped = err instanceof HostGoneError ? err : new HostGoneError(err.message)
-    for (const pending of this.pending.values()) pending.reject(wrapped)
-    this.pending.clear()
-    this.outbox = []
-    this.onExit?.()
-  }
-
-  /** Whether a connection (authenticated or still authenticating) is held. */
-  isAttached(): boolean {
-    return this.socket !== undefined
-  }
-
-  /**
-   * Accept the child's connection (called by the server). Exactly one socket
-   * is ever attached; the server drops any further connection. Commands stay
-   * queued until the child's first line authenticates with the spawn token.
-   */
-  attach(socket: import('node:net').Socket): void {
-    if (this.socket !== undefined) {
-      // Already attached: this is a second connection; reject it.
-      socket.destroy()
-      return
-    }
-    this.socket = socket
-    socket.setEncoding('utf8')
-    // Without an 'error' listener a remote reset (ECONNRESET/EPIPE) throws an
-    // uncaught 'error' event and crashes the whole DSH process; 'close' below
-    // does the cleanup.
-    socket.on('error', error => {
-      process.stderr.write(`[dsh-browser host] socket error: ${String(error)}\n`)
-    })
-    socket.on('data', chunk => this.onData(chunk))
-    socket.on('close', () => {
-      this.connected = false
-      if (!this.dead) {
-        this.fail(new Error('dsh-builtin-browser: browser host connection closed'))
-      }
-    })
-    // The child must authenticate within the readiness budget; otherwise the
-    // connection is treated as hostile and torn down.
-    this.helloTimer = setTimeout(() => {
-      if (this.awaitingHello) {
-        socket.destroy()
-        this.fail(new Error('dsh-builtin-browser: browser host did not authenticate'))
-      }
-    }, READY_TIMEOUT_MS)
-  }
-
-  private onData(chunk: string | Buffer): void {
-    this.buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
-    // Safety net: a pathological child (or a reply larger than expected)
-    // must not grow the parent's memory without bound. The child caps
-    // downloads at 256 MiB, so a healthy stream never approaches this.
-    if (this.buffer.length > MAX_RPC_BUFFER_BYTES) {
-      this.buffer = ''
-      this.fail(new Error(`dsh-builtin-browser: RPC reply exceeded ${MAX_RPC_BUFFER_BYTES} bytes`))
-      return
-    }
-    let nl: number
-    while ((nl = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, nl).trim()
-      this.buffer = this.buffer.slice(nl + 1)
-      if (line === '') continue
-      let msg: { id?: number; op?: string; token?: string; ok?: boolean; result?: unknown; err?: string; action?: unknown; windowId?: unknown }
-      try {
-        msg = JSON.parse(line) as typeof msg
-      } catch {
-        // Non-protocol line; ignore.
-        continue
-      }
-      if (msg.op === 'userAction' || msg.op === 'viewClosed') {
-        // A fire-and-forget notification from the child's own UI (toolbar). These carry no
-        // reply and no pending id, and they hand the provider a session-level verb — so they
-        // are dispatched ONLY once the peer has proved it knows the spawn token.
-        //
-        // They used to be handled before the hello check, while the module comment claimed an
-        // unauthenticated peer "is disconnected immediately … a spoofed socket never sees
-        // traffic". Both were wrong: any loopback process that won the race for the single
-        // accepted socket could inject `viewClosed` and end the human's browser session
-        // before the token check rejected it. Only the loopback interface can connect, so
-        // this is a same-machine race rather than a remote attack — which is exactly the
-        // kind of thing the token exists to close.
-        if (this.awaitingHello) {
-          this.awaitingHello = false
-          this.clearHelloTimer()
-          this.socket?.destroy()
-          this.fail(new Error('dsh-builtin-browser: browser host sent a notification before authenticating'))
-          return
-        }
-        if (msg.op === 'userAction') {
-          // Route it straight to the host's user-action handler (which the provider registered).
-          this.onUserAction?.(msg.action as BrowserUserAction)
-        } else {
-          // The human closed the window, so the interface that session showed is gone. The
-          // provider decides what that ends — browsing history and login state survive on
-          // disk, only the session itself does not.
-          this.onViewClosed?.(typeof msg.windowId === 'string' ? msg.windowId : '')
-        }
-        continue
-      }
-      if (this.awaitingHello) {
-        // The FIRST line must be the child's hello carrying the spawn token.
-        // Anything else (or a wrong token) means a spoofed connection: drop
-        // it and fail every pending call rather than trust the line.
-        this.awaitingHello = false
-        this.clearHelloTimer()
-        if (msg.op !== 'hello' || msg.token !== this.token) {
-          this.socket?.destroy()
-          this.fail(new Error('dsh-builtin-browser: browser host authentication failed'))
-          return
-        }
-        this.connected = true
-        // Flush anything queued while disconnected — now that the peer is
-        // authenticated, it is safe to send commands.
-        if (this.outbox.length > 0) {
-          for (const line of this.outbox) this.socket?.write(line + '\n')
-          this.outbox = []
-        }
-        continue
-      }
-      if (typeof msg.id !== 'number') continue
-      const pending = this.pending.get(msg.id)
-      if (pending === undefined) continue
-      this.pending.delete(msg.id)
-      if (msg.ok === true) pending.resolve(msg.result)
-      else pending.reject(new Error(msg.err ?? 'browser host command failed'))
-    }
-  }
-
-  /** Send one command and await the reply. */
-  call<T = unknown>(op: string, payload: Record<string, unknown> = {}): Promise<T> {
-    if (this.dead) {
-      return Promise.reject(new HostGoneError('dsh-builtin-browser: browser host is not running'))
-    }
-    const id = this.nextId++
-    const line = JSON.stringify({ id, op, ...payload })
-    return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject })
-      if (this.connected && this.socket !== undefined) {
-        try {
-          this.socket.write(line + '\n')
-        } catch {
-          // The socket died between the dead check and the write; the 'close'
-          // handler fails the rest. Reject THIS call as host-gone so the
-          // caller can recover immediately instead of hanging.
-          this.pending.delete(id)
-          reject(new HostGoneError('dsh-builtin-browser: browser host connection closed'))
-        }
-      } else {
-        // Not connected yet: queue; attach() flushes on the child's arrival.
-        this.outbox.push(line)
-      }
-    })
-  }
-
-  /**
-   * How long the child gets to exit by itself after the socket closes, before it is killed.
-   * The child quits on that signal, so in practice this is a few dozen milliseconds; the timer
-   * exists for the case where it does not, and it is deliberately NOT unref'd — the parent must
-   * stay alive long enough to enforce it, or the escalation would be dropped with the process.
-   */
-  private static readonly KILL_GRACE_MS = 500
-  private killGraceTimer: NodeJS.Timeout | undefined
-
-  /**
-   * Terminate the child, after giving it the chance to shut down properly.
-   *
-   * The socket goes first, because that is the signal the child actually handles: its `close`
-   * listener quits the app, and a normal quit is what lets Chromium write its profile out. Only
-   * a child still alive after the grace period is killed outright.
-   *
-   * This order used to be the other way round, justified by a comment claiming the child's own
-   * path "closes its window and flushes the profile", which made killing first the safer order.
-   * Both halves of that were wrong: the path ran `app.exit(0)`, which skips before-quit/will-quit
-   * and does not flush Chromium's profile writers at all; and on Windows `child.kill()` is
-   * TerminateProcess, which lands before the child can run any handler whatsoever. So the
-   * graceful path that comment was protecting never got to start, and the profile went
-   * unflushed on every single dispose.
-   */
-  kill(): void {
-    this.clearHelloTimer()
-    try { this.socket?.destroy() } catch { /* already closed */ }
-    const child = this.child
-    this.clearKillGrace()
-    this.killGraceTimer = setTimeout(() => {
-      try { child.kill() } catch { /* already gone */ }
-    }, ElectronChildClient.KILL_GRACE_MS)
-  }
-}
-
 /** One view in the child: its id, used for every command. */
 class RemoteView implements ElectronViewHandle {
-  constructor(readonly id: string, private readonly client: ElectronChildClient) {}
+  readonly id: string
+  private readonly client: ElectronChildClient
+  constructor(id: string, client: ElectronChildClient) {
+    this.id = id
+    this.client = client
+  }
 
-  sendCommand(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>> {
+  sendCommand(method: string, params?: Record<string, unknown>, options?: CommandOptions): Promise<Record<string, unknown>> {
     return this.client.call<Record<string, unknown>>('command', {
       viewId: this.id,
       method,
       params: params ?? {},
+      ...options?.sessionId !== undefined ? { sessionId: options.sessionId } : {},
     })
+  }
+
+  /** Read this view's bounded network history from the child host. */
+  async getNetworkHistory(options?: { readonly reset?: boolean }): Promise<readonly CdpNetworkHistoryEntry[]> {
+    const result = await this.client.call<{ entries?: readonly CdpNetworkHistoryEntry[] }>('getNetworkHistory', {
+      viewId: this.id,
+      ...options?.reset === true ? { reset: true } : {},
+    })
+    return result.entries ?? []
   }
 
   /** Give this view web focus in the child, so keyboard input reaches the page. */
@@ -782,11 +80,11 @@ class RemoteView implements ElectronViewHandle {
   }
 
   /** Ask the child to download a URL to a local file (keeps cookies/login). */
-  async download(url: string, savePath: string): Promise<void> {
-    // The child writes the file itself (temp + rename); only a small
-    // confirmation crosses the RPC, so large downloads never balloon the
-    // parent's memory or hit the single-line cap.
-    await this.client.call<{ path: string }>('download', { viewId: this.id, url, savePath })
+  async download(url: string, savePath: string): Promise<BrowserDownloadNetworkEvidence | undefined> {
+    // The child writes the file itself (temp + rename); only small provenance
+    // metadata crosses the RPC, so large downloads never balloon the parent's memory.
+    const result = await this.client.call<{ path: string; transfer?: BrowserDownloadNetworkEvidence }>('download', { viewId: this.id, url, savePath })
+    return result.transfer
   }
 
   /** Native capturePage snapshot of the view (base64 + mime). */
@@ -844,6 +142,7 @@ function formatDelay(ms: number): string {
  * ctx.electronViewHost.
  */
 export class RemoteElectronViewHost implements ElectronBrowserViewHost {
+  readonly carrierName = 'builtin-electron'
   private client: ElectronChildClient | undefined
   private server: Server | undefined
   private pendingSocket: Socket | undefined
@@ -872,16 +171,26 @@ export class RemoteElectronViewHost implements ElectronBrowserViewHost {
    * next open starts clean instead of resuming a window nobody can see.
    */
   private viewClosedHandler: ((windowId: string) => void) | undefined
-
+  private readonly hostMainPath: string
+  private readonly spawnExecutable?: string
+  private readonly probe: () => void
+  private readonly ephemeralUserDataDir?: string
   constructor(
-    private readonly hostMainPath: string,
+    hostMainPath: string,
     /** Test seam: the executable to spawn instead of the resolved Electron
      *  binary. Absent -> resolveElectronPath() (production behavior). */
-    private readonly spawnExecutable?: string,
+    spawnExecutable?: string,
     /** Test seam: the binary probe behind `available()`. Absent ->
      *  resolveElectronPath(). */
-    private readonly probe: () => void = resolveElectronPath,
-  ) {}
+    probe: () => void = resolveElectronPath,
+    /** Optional ephemeral userData directory when cookies.persist is false; removed on dispose(). */
+    ephemeralUserDataDir?: string,
+  ) {
+    this.hostMainPath = hostMainPath
+    this.spawnExecutable = spawnExecutable
+    this.probe = probe
+    this.ephemeralUserDataDir = ephemeralUserDataDir
+  }
 
   /**
    * Cheap usability probe: can we find an Electron binary to spawn? The scan
@@ -911,6 +220,18 @@ export class RemoteElectronViewHost implements ElectronBrowserViewHost {
       process.stderr.write(`[dsh-browser host] electron unavailable: ${error instanceof Error ? error.message : String(error)}\n`)
     }
     return this.electronAvailable
+  }
+
+  /**
+   * Retire a negative binary-probe cache immediately after on-demand provisioning
+   * finishes so the very next call sees the new binary without waiting out the
+   * cooldown or restarting DSH.
+   */
+  refreshAvailability(): void {
+    if (this.electronAvailable === false) {
+      this.electronAvailable = undefined
+      this.nextProbeAt = 0
+    }
   }
 
   /**
@@ -1089,7 +410,7 @@ export class RemoteElectronViewHost implements ElectronBrowserViewHost {
     })
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
-      server.listen(0, '127.0.0.1', () => resolve())
+      server.listen(0, LOOPBACK_IPV4, () => resolve())
     })
     // A later server error (rare on a loopback ephemeral port) must not crash
     // the process; the client's fail path handles the actual recovery.
@@ -1110,6 +431,7 @@ export class RemoteElectronViewHost implements ElectronBrowserViewHost {
       action => this.userActionHandler?.(action),
       windowId => this.viewClosedHandler?.(windowId),
       this.spawnExecutable,
+      this.ephemeralUserDataDir,
     )
     if (this.pendingSocket !== undefined) {
       this.client.attach(this.pendingSocket)
@@ -1162,10 +484,11 @@ export class RemoteElectronViewHost implements ElectronBrowserViewHost {
     // of going stale (only the page state is lost).
   }
 
-  createView(): ElectronViewHandle {
+  createView(identity?: BrowserTabWireId): ElectronViewHandle {
     // The seam is synchronous; the provider uses the handle immediately, so
     // commands are deferred until the child is up and the view materialized.
-    const id = `view:${Math.random().toString(36).slice(2, 10)}`
+    const id = identity ?? tabWireId({ owner: 'standalone', session: randomUUID(), tab: randomUUID() })
+    readTabHandle(id)
     const view = new DeferredRemoteView(id, () => this.ensureView(id))
     this.views.set(id, view)
     return view
@@ -1223,7 +546,8 @@ export class RemoteElectronViewHost implements ElectronBrowserViewHost {
    *  - showing a view that does not exist yet is a no-op in the child, so the
    *    view must be materialized first (a fresh tab's createView races the
    *    provider's showActive);
-   *  - a view whose renderer was replaced by a navigation is \"already\n   *    visible\" and therefore skipped by the child's flicker-avoidance fast
+   *  - a view whose renderer was replaced by a navigation is "already
+   *    visible" and therefore skipped by the child's flicker-avoidance fast
    *    path, leaving the new renderer without a surface.
    *
    * The barrier ping is meaningful because the child handles messages strictly
@@ -1303,17 +627,27 @@ export class RemoteElectronViewHost implements ElectronBrowserViewHost {
     this.pendingSocket = undefined
     this.readyPromise = undefined
     this.views.clear()
+    if (this.ephemeralUserDataDir !== undefined) {
+      const dir = this.ephemeralUserDataDir
+      setTimeout(() => {
+        try { rmSync(dir, { recursive: true, force: true }) } catch { /* best-effort cleanup */ }
+      }, 600).unref?.()
+    }
   }
 }
 
 /** A view handle that waits for child readiness before issuing commands. */
 class DeferredRemoteView implements ElectronViewHandle {
   private materialized: Promise<RemoteView> | undefined
-
+  readonly id: string
+  private readonly materialize: () => Promise<RemoteView>
   constructor(
-    readonly id: string,
-    private readonly materialize: () => Promise<RemoteView>,
-  ) {}
+    id: string,
+    materialize: () => Promise<RemoteView>,
+  ) {
+    this.id = id
+    this.materialize = materialize
+  }
 
   /**
    * Materialize once and cache: every operation on the same handle must
@@ -1348,7 +682,7 @@ class DeferredRemoteView implements ElectronViewHandle {
    * with "browser host is not running". Instead: drop the cache, rebuild the
    * view against a freshly spawned child, and retry the operation exactly
    * once — so sessions that survive a host death self-heal on their FIRST
-   * call after it, without a manual dsh_browser_reset_session. Page-level errors
+   * call after it, without a manual dsh_browser_reset with scope "session". Page-level errors
    * are never retried (the view itself is fine).
    */
   private async withRecovery<T>(op: (view: RemoteView) => Promise<T>): Promise<T> {
@@ -1366,11 +700,15 @@ class DeferredRemoteView implements ElectronViewHandle {
     }
   }
 
-  async sendCommand(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.withRecovery(view => view.sendCommand(method, params))
+  async sendCommand(method: string, params?: Record<string, unknown>, options?: CommandOptions): Promise<Record<string, unknown>> {
+    return this.withRecovery(view => view.sendCommand(method, params, options))
   }
 
-  async download(url: string, savePath: string): Promise<void> {
+  async getNetworkHistory(options?: { readonly reset?: boolean }): Promise<readonly CdpNetworkHistoryEntry[]> {
+    return this.withRecovery(view => view.getNetworkHistory(options))
+  }
+
+  async download(url: string, savePath: string): Promise<BrowserDownloadNetworkEvidence | void> {
     return this.withRecovery(view => view.download(url, savePath))
   }
 
@@ -1396,47 +734,6 @@ class DeferredRemoteView implements ElectronViewHandle {
   }
 }
 
-/**
- * Append one host-diagnostics chunk to `$DSH_HOME/logs/dsh-builtin-browser-host.log`.
- * Best-effort and self-limiting: diagnostics must never break the host or grow
- * without bound, so failures are swallowed and the file is truncated when it
- * gets large (a crash loop writes quickly).
- */
-const HOST_LOG_MAX_BYTES = 2 * 1024 * 1024
-
-/**
- * ISO timestamp prefix for host-log lines. This log is the only place a spawn
- * failure is recorded, and an undated line cannot be lined up with anything else
- * that happened on the machine — a plugin update replacing the entry script, for
- * instance — which is precisely the question this log gets asked.
- */
-function hostStamp(): string {
-  return new Date().toISOString()
-}
-
-function appendHostLog(text: string): void {
-  const home = process.env.DSH_HOME
-  if (home === undefined || home === '') return
-  try {
-    const dir = join(home, 'logs')
-    const file = join(dir, 'dsh-builtin-browser-host.log')
-    try {
-      if (statSync(file).size > HOST_LOG_MAX_BYTES) {
-        // Discard the old bytes but leave a dated marker: truncating to empty
-        // makes a rotation look like "nothing ever happened", which is how the
-        // history of a crash loop gets silently swallowed.
-        writeFileSync(file, `${hostStamp()} log rotated: previous content exceeded ${String(HOST_LOG_MAX_BYTES)} bytes and was discarded\n`)
-      }
-    } catch {
-      // No readable file yet: the log directory may not exist. When statSync
-      // succeeded the file exists, so its directory does too and creating it
-      // again was a redundant syscall on every child stdout/stderr line.
-      mkdirSync(dir, { recursive: true })
-    }
-    appendFileSync(file, text)
-  } catch { /* diagnostics are best-effort only */ }
-}
-
 /** Reject a promise if it does not settle within the budget. */
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return withTimeoutShared(promise, ms, () => new Error(`${message} (${ms}ms)`))
@@ -1453,10 +750,5 @@ export function defaultHostMainPath(): string {
  * steps; `resolveElectronPath` is the full resolution order.
  */
 export const internals = {
-  electronDistCandidates,
-  electronDistExe,
-  electronExeBeside,
-  isBareElectron,
-  resolveElectronPath,
-  resolveElectronPathImpl,
+  ...electronPathInternals,
 }

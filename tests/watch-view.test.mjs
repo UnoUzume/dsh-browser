@@ -6,16 +6,16 @@
 //   4. stop() only flipped a shared boolean, so a request already in flight painted a stale
 //      frame after a reopen and scheduled a SECOND screenshot loop; two quick clicks did the same.
 //
-// This loads the real client.js into a VM with a minimal DOM and a deferred fetch transport.
+// This loads the built settings panel (lib/client.js) into a VM with a minimal DOM and a deferred fetch transport.
 // The transport never runs a timer, so "one loop" is countable as the number of pending
 // timeouts, and frames are resolved by hand to control exactly when an old request returns.
 // It does NOT claim a native Desktop / LAN viewing E2E; that belongs to the integration run.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { settingsPanelBundle } from './helpers/client-build.mjs'
 
-const SOURCE = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+const SOURCE = settingsPanelBundle()
 const FIRST = 'browser:first-created'
 const LATEST = 'browser:current-conversation'
 
@@ -25,7 +25,7 @@ const tick = async () => {
   await new Promise(resolve => setTimeout(resolve, 0))
 }
 
-function makeFixture(sessions = [FIRST, LATEST]) {
+function makeFixture(sessions = [FIRST, LATEST], state = { bridge: { state: 'installed', present: true }, maintenance: { ok: true } }) {
   const nodes = []
   const timers = new Map()
   const frames = []
@@ -49,11 +49,25 @@ function makeFixture(sessions = [FIRST, LATEST]) {
       setAttribute(k, v) { node.attributes[k] = String(v) },
       getAttribute(k) { return node.attributes[k] ?? null },
       removeAttribute(k) { delete node.attributes[k] },
+      get isConnected() { return true },
+      querySelector(sel) {
+        const klass = String(sel).replace(/^\./, '')
+        const walk = current => {
+          for (const child of current.children) {
+            if (child.className === klass) return child
+            const found = walk(child)
+            if (found !== null) return found
+          }
+          return null
+        }
+        return walk(node)
+      },
       appendChild(child) { node.children.push(child); child.parent = node; return child },
       insertBefore(child, before) {
         const at = node.children.indexOf(before)
         if (at === -1) node.children.unshift(child)
         else node.children.splice(at, 0, child)
+        child.parent = node
         return child
       },
       addEventListener(name, fn) { listeners.set(name, fn) },
@@ -88,7 +102,11 @@ function makeFixture(sessions = [FIRST, LATEST]) {
     const path = String(url)
     requests.push({ path, init })
     if (path.endsWith('/sessions')) return Promise.resolve(reply({ enabled: true, sessions }))
-    if (path.endsWith('/bridge-status')) return Promise.resolve(reply({ bridge: { state: 'installed', present: true } }))
+    if (path.endsWith('/bridge-status')) {
+      if (state.offline === true) return Promise.reject(new Error('desktop offline'))
+      return Promise.resolve(reply({ bridge: state.bridge }))
+    }
+    if (path.endsWith('/bridge-maintenance')) return Promise.resolve(reply(state.maintenance))
     if (path.includes('/frame?')) {
       return new Promise(resolve => frames.push({ path, resolve: label => resolve({
         ok: true, status: 200, blob: async () => ({ label }),
@@ -111,7 +129,7 @@ function makeFixture(sessions = [FIRST, LATEST]) {
     setTimeout: fn => { const id = ++timerSerial; timers.set(id, fn); return id },
     clearTimeout: id => timers.delete(id),
   }
-  vm.runInNewContext(SOURCE, sandbox, { filename: 'client.js' })
+  vm.runInNewContext(SOURCE, sandbox, { filename: 'lib/client.js' })
   assert.equal(typeof factory, 'function', 'the bundle registered its ModuleLoader factory')
   const exports = factory(id => { if (id === 'react') return {}; throw new Error(`unexpected require: ${id}`) })
   exports.apply({
@@ -219,4 +237,47 @@ test('the frame request carries an abort signal from the current run', async () 
   const init = f.requests.find(entry => entry.path.includes('/frame?'))?.init
   assert.ok(init !== undefined, 'the request has an init object')
   assert.ok(init.signal !== undefined, 'and it can be cancelled on stop')
+})
+
+test('a completed bridge retry removes the interrupted-maintenance notice', async () => {
+  // The notice used to be written once and never removed: a retry that completed while the
+  // panel was open left "maintenance was interrupted" on screen next to a working bridge.
+  const state = {
+    bridge: { state: 'missing', present: true, command: 'dsh plugin bridge' },
+    maintenance: { ok: true, retryable: true, job: { id: 'reinstall-1', phase: 'cancelled' } },
+  }
+  const f = makeFixture([FIRST], state)
+  await tick()
+  // byClass also sees detached nodes, so the assertion walks the live tree: a removed
+  // notice is gone from document.body, not just unlinked from its parent.
+  const notice = () => f.document.body.querySelector('.dsh-bw-watch-bridge')
+  assert.ok(notice(), 'the interrupted job surfaces as a retry notice')
+  assert.ok(notice().children.some(child => child.textContent === 'watch.bridgeRetry'), 'with the retry line')
+  assert.equal(f.timers.size, 1, 'a retryable job keeps a slow re-check pending')
+
+  // A retry armed from the settings dialog turns the job active; the panel's pending timer
+  // re-checks and keeps polling while it runs.
+  state.maintenance = { ok: true, retryable: false, job: { id: 'reinstall-2', phase: 'verifying' } }
+  for (const fn of [...f.timers.values()]) fn()
+  await tick()
+  assert.ok(notice(), 'the notice stays while the retry is running')
+  assert.equal(f.timers.size, 1, 'still polling while the job runs')
+
+  // A status read that fails mid-retry — the maintenance restart takes Desktop's routes offline —
+  // keeps the notice and its poll instead of dropping the retry instructions.
+  state.offline = true
+  for (const fn of [...f.timers.values()]) fn()
+  await tick()
+  assert.ok(notice(), 'the notice survives a failed status read')
+  assert.equal(f.timers.size, 1, 'and the re-check is still armed')
+  state.offline = false
+
+  // The job completes and the bridge is installed: the next re-check clears the notice instead
+  // of letting it sit beside a working bridge.
+  state.bridge = { state: 'installed', present: true }
+  state.maintenance = { ok: true, retryable: false, job: { id: 'reinstall-2', phase: 'completed' } }
+  for (const fn of [...f.timers.values()]) fn()
+  await tick()
+  assert.equal(notice(), null, 'the notice is gone once the job completed')
+  assert.equal(f.timers.size, 0, 'and nothing keeps polling')
 })

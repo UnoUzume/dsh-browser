@@ -28,14 +28,21 @@ test('the DSH range is declared where DSH reads it', () => {
   assert.ok(manifest.engines.dsh.trim() !== '', 'and it is not empty')
 })
 
-test('engines.dsh covers every release the peers claimed', () => {
-  // The guide is explicit: peers no longer widen or narrow an engines.dsh range, so the range has to
-  // cover everything the package supports on its own. Keeping them identical is the simplest way to
-  // be sure the answer did not change when the rule did.
+test('engines.dsh covers every DSH line this plugin verifies', () => {
+  // 0.2.2-rc.3 is the oldest line CI assembles a workspace for, and the official desktop ships
+  // 0.2.2-rc.5; 0.3.0-rc.2 is the current prerelease line. All seven must install, and nothing older may:
+  // the authentication path below rc.3 has no evidence behind it.
+  assert.equal(manifest.engines.dsh, '>=0.2.2-rc.3 <0.3.0', 'engines.dsh covers the verified DSH lines')
+
   const ranges = new Set(dshPeerRanges())
   assert.ok(ranges.size > 0, 'the peer fallback ranges exist')
-  assert.deepEqual([...ranges], [manifest.engines.dsh],
-    'engines.dsh matches the peer ranges exactly, so either rule gives the same answer')
+  for (const range of ranges) {
+    if (range.startsWith('workspace:')) {
+      assert.equal(range, 'workspace:^', 'workspace peers track the host checkout, not a published runtime range')
+    } else {
+      assert.equal(range, manifest.engines.dsh, 'published peer ranges agree with the runtime contract')
+    }
+  }
 })
 
 test('the retired location is not presented as a decision', () => {
@@ -56,13 +63,11 @@ test('DSH itself agrees, when the checkout is available', async () => {
   }
   const { evaluatePluginCompatibility } = await import(`file:///${checker}`)
 
-  // Supported: the version this was verified on, and the two earlier ones the docs record.
-  for (const supported of ['0.2.1-rc.5', '0.2.1-rc.1', '0.2.0-rc.2', '0.1.1-rc.2']) {
+  for (const supported of ['0.2.2-rc.3', '0.2.2-rc.5', '0.2.3-alpha.3', '0.2.3-alpha.4', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2']) {
     assert.equal(evaluatePluginCompatibility(manifest, {}, supported), undefined,
       `${supported} must be accepted`)
   }
-  // Outside the declared range, in both directions.
-  for (const unsupported of ['0.3.0', '0.1.0-rc.8']) {
+  for (const unsupported of ['0.3.0', '0.2.2-rc.1', '0.1.0-rc.8']) {
     const verdict = evaluatePluginCompatibility(manifest, {}, unsupported)
     assert.notEqual(verdict, undefined, `${unsupported} must be refused`)
     assert.deepEqual(verdict.requirements, { 'engines.dsh': manifest.engines.dsh },
@@ -81,7 +86,7 @@ test('the documented update path matches what DSH now refuses', () => {
   const read = p => readFileSync(new URL(p, import.meta.url), 'utf8')
   const guide = read('../docs/user-guide.md')
   const readme = read('../README.md')
-  const readmeEn = read('../README.en.md')
+  const readmeZh = read('../README.zh.md')
 
   assert.match(guide, /already-installed/, 'the user guide names the failure')
   assert.match(guide, /dsh plugin --profile \S+ remove dsh-builtin-browser/, 'and gives the remove step')
@@ -93,5 +98,5 @@ test('the documented update path matches what DSH now refuses', () => {
     'the guide orders removal before installation')
 
   assert.match(readme, /remove dsh-builtin-browser/, 'the README entry point carries the two-step note too')
-  assert.match(readmeEn, /remove dsh-builtin-browser/, 'and so does the English one')
+  assert.match(readmeZh, /remove dsh-builtin-browser/, 'and so does the Chinese translation')
 })

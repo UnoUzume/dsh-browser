@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { HistoryStore } from '../lib/browser-electron/history-store.js'
+import { HistoryStore } from '../lib/host/history-store.js'
 import { ElectronBrowserProvider } from '../lib/browser-electron/provider.js'
 
 /** A unique history file per test, so nothing leaks between them. */
@@ -36,7 +36,7 @@ async function waitFor(fn, ms = 3000) {
 
 /**
  * Host stub whose CDP surface answers the two probes the provider makes around
- * navigation: the per-document stamp (settle) and the URL/title read (visit).
+ * navigation: the acknowledged document and the URL/title read (visit).
  */
 function makeHost({ url = 'https://example.com/', title = 'Example' } = {}) {
   let counter = 0
@@ -46,10 +46,12 @@ function makeHost({ url = 'https://example.com/', title = 'Example' } = {}) {
       return {
         id: `view${++counter}`,
         async sendCommand(method, params) {
-          if (method === 'Page.navigate') { loads += 1; return {} }
+          if (method === 'Page.navigate') { loads += 1; return { frameId: 'main', loaderId: String(loads) } }
+          if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', loaderId: String(loads), url } } }
+          if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 }
           if (method === 'Runtime.evaluate') {
             const expr = params.expression ?? ''
-            if (expr.includes('timeOrigin')) return { result: { value: `${loads}|complete` } }
+            if (expr === 'document.readyState' || expr.includes('DOMContentLoaded')) return { result: { value: 'complete' } }
             if (expr.includes('document.title')) return { result: { value: `${url}\u0000${title}` } }
             if (expr.trim() === 'location.href') return { result: { value: url } }
             return { result: { value: { ok: true } } }
@@ -137,8 +139,9 @@ test('pruning keeps the newest entries and bounds the file', () => {
 
 test('the provider records a visit after navigation, and lists it back', async () => {
   const file = historyFile()
+  const store = new HistoryStore(file)
   const p = new ElectronBrowserProvider(makeHost({ url: 'https://example.com/page', title: 'Example Page' }), {
-    history: { file },
+    visitedHistory: store,
   })
   const sid = await p.open()
   await p.navigate(sid, { url: 'https://example.com/page' })
@@ -146,7 +149,7 @@ test('the provider records a visit after navigation, and lists it back', async (
   const recorded = await waitFor(() => readHistory(file).includes('https://example.com/page'))
   assert.ok(recorded, 'the visit reached disk')
 
-  const listed = p.visited()
+  const listed = store.list()
   assert.equal(listed.length, 1)
   assert.equal(listed[0].url, 'https://example.com/page')
   assert.equal(listed[0].title, 'Example Page')
@@ -155,14 +158,14 @@ test('the provider records a visit after navigation, and lists it back', async (
 
 test('history can be switched off entirely, and the browser keeps working', async () => {
   const file = historyFile()
-  const p = new ElectronBrowserProvider(makeHost(), { history: { enabled: false, file } })
+  const p = new ElectronBrowserProvider(makeHost())
   const sid = await p.open()
   await p.navigate(sid, { url: 'https://example.com/' })
 
   // Give the (absent) recorder a moment to prove it stays silent.
   await new Promise(resolve => setTimeout(resolve, 150))
   assert.equal(readHistory(file), '', 'nothing reached disk')
-  assert.deepEqual(p.visited(), [], 'nothing recorded while disabled')
+  assert.deepEqual(readHistory(file), '', 'nothing recorded while disabled')
   await p.close(sid)
 })
 

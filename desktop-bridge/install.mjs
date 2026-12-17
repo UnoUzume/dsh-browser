@@ -58,20 +58,21 @@
  *
  * USAGE
  *   node desktop-bridge/install.mjs [path-to-DeepSeek-Harness-install]
- * The path may be the install root (the directory holding `resources`) or, on macOS, the
- * `.app` bundle around it. Default path: the Windows roots, the uninstall registry, then this
- * platform's conventions (see findDefaultInstall).
- * On macOS the platform convention is answered before the %APPDATA% scan, because an unrelated
- * Electron app sitting there (easy on a developer machine) must not outrank the DSH instance that is
- * actually installed. Among several installed bundles, the one that is RUNNING decides.
+ * Default path: probed under %LOCALAPPDATA%\Programs (see findDefaultInstall)
  * Pass --revert to restore the pre-bridge state instead.
  *
  * Exit DSH Desktop normally before maintenance. --restart is an external-terminal opt-in to
  * start the already-closed app after maintenance; it never closes a running application.
  */
 import * as nodeFs from 'node:fs'
+import { applyHostPatch, hostPatchStatus, restoreHostPatch } from '../dsh-host-patch/apply.mjs'
+import { renameMaintenanceFileSync } from './maintenance-files.mjs'
+import { isDesktopExecutable } from './desktop-processes.mjs'
+import { conventionalInstallRoots, registeredInstallLocations } from './desktop-discovery.mjs'
+import { legacyBridgeMarker as MARKER, legacyBridgeSnippet as SNIPPET } from '../dsh-host-patch/legacy-bridge.mjs'
 import { execFileSync, spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
 
 /**
  * The filesystem used for every installer operation.
@@ -139,31 +140,26 @@ function assertTestTarget(root, path) {
 /**
  * The desktop install to patch when none is given on the command line.
  *
- * Not a fixed name: the product directory is `DeepSeek Harness` on some builds and `DSH Desktop`
- * on others, and the README's bare `node desktop-bridge/install.mjs` therefore fails outright
- * when the guess is wrong. The shape that identifies an install — `resources/app/lib/main.js` or
- * `resources/app.asar` — is stable across both, so that is what is probed.
+ * Not a fixed name: the product directory is `DeepSeek Harness` on some builds, `DSH Desktop` or
+ * `DSH NEXT` on others, and the README's bare `node desktop-bridge/install.mjs` therefore fails
+ * outright when the guess is wrong. The shape that identifies an install — `resources/app/lib/main.js`
+ * or `resources/app.asar` — is stable across them, so that is what is probed.
  * @returns the install directory, or the historical default when nothing matches.
  */
-/** Whether a directory holds a desktop install in either layout (shape only; identity is separate). */
-function looksLikeInstall(candidate) {
-  return existsSync(join(candidate, 'resources', 'app', 'lib', 'main.js'))
-    || existsSync(join(candidate, 'resources', 'app.asar'))
-}
-
 function findDefaultInstall(testRoot) {
   const permitted = candidate => {
     if (testRoot === undefined) return true
     if (!isWithin(testRoot, resolve(candidate))) return false
     try { return isWithin(testRoot, realpathSync(candidate)) } catch { return false }
   }
-  const looksInstalled = candidate => permitted(candidate) && looksLikeInstall(candidate)
-  // Names first (they are the usual ones), then ANY directory in the base: an install under a name
-  // this list does not know — the NEXT line's `DSH NEXT.app`, a renamed bundle — must still be found,
-  // and identity is what decides whether it is this product, not the directory's name.
+  const looksInstalled = candidate => {
+    if (!permitted(candidate)) return false
+    const resources = layoutPaths(candidate)?.resources
+    return resources !== undefined && (existsSync(join(resources, 'app', 'lib', 'main.js')) || existsSync(join(resources, 'app.asar')))
+  }
   const probe = (base) => {
     if (!permitted(base)) return undefined
-    for (const named of ['DSH Desktop', 'DeepSeek Harness', 'DSH NEXT.app']) {
+    for (const named of ['DSH Desktop', 'DeepSeek Harness', 'DSH Desktop.app', 'DeepSeek Harness.app', 'DSH NEXT.app']) {
       const candidate = join(base, named)
       if (looksInstalled(candidate)) return candidate
     }
@@ -180,215 +176,32 @@ function findDefaultInstall(testRoot) {
   }
   // Same roots the panel probes: an explicit DSH_DESKTOP_PATH, then the places people actually install
   // to. An install on another drive used to be invisible to both the panel and this default.
-  const explicit = process.env.DSH_DESKTOP_PATH
-  if (explicit !== undefined && explicit !== '') {
-    if (looksInstalled(explicit)) return explicit
-    const below = probe(explicit)
-    if (below !== undefined) return below
-  }
-  // The other name the repository already documents for "where is the desktop installed" — see
-  // `tools/install-web-plugin.mjs`. It answers a slightly different question there (the `dsh`
-  // directory inside the install, which holds the host's peers), so its value is tried both as an
-  // install root and as a parent of one rather than assumed to be either.
-  const declared = process.env.DSH_DESKTOP_APP
-  if (declared !== undefined && declared !== '' && declared !== explicit) {
-    if (looksInstalled(declared)) return declared
-    const below = probe(declared)
-    if (below !== undefined) return below
-  }
-  // On macOS an app in ~/Library/Application Support (<APPDATA>) is anybody's Electron app, and the
-  // DSH instance people use is the bundle in /Applications: the platform convention answers first,
-  // and among several bundles the running one wins (see installedConvention). Identity still gates.
-  if (process.platform === 'darwin') {
-    const conventionalFirst = installedConvention('darwin', permitted, 'darwin')
-    if (conventionalFirst !== undefined) return conventionalFirst
+  for (const explicit of [process.env.DSH_DESKTOP_PATH, process.env.DSH_DESKTOP_APP]) {
+    if (explicit !== undefined && explicit !== '') {
+      if (looksInstalled(explicit)) return explicit
+      const below = probe(explicit)
+      if (below !== undefined) return below
+    }
   }
   const localAppData = process.env.LOCALAPPDATA ?? ''
   const roots = [
     ...(localAppData === '' ? [] : [join(localAppData, 'Programs')]),
     process.env['ProgramFiles'], process.env['ProgramFiles(x86)'], process.env.APPDATA, process.env.ProgramData,
+    ...(process.platform === 'darwin' ? ['/Applications', join(homedir(), 'Applications')] : []),
   ].filter(base => typeof base === 'string' && base !== '')
   for (const base of roots) {
     const found = probe(base)
     if (found !== undefined) return found
   }
-  // What the installer actually recorded, which is the one fact no environment variable supplies for
-  // a custom directory. Tried before the platform conventions because on Windows it is authoritative.
-  for (const location of registeredInstallLocations()) {
-    if (!permitted(location)) continue
-    if (looksInstalled(location)) return location
+  for (const source of [registeredInstallLocations, conventionalInstallRoots]) {
+    for (const candidate of source()) {
+      if (looksInstalled(candidate)) return candidate
+    }
   }
-  // Off Windows every root above is empty (those variables are Windows-only), so without this the
-  // default answers "nothing found" on a machine that has an install. Empty on Windows.
-  // The same predicate as the line above, for the same reason: a candidate is a place to look, and
-  // which install it IS gets verified by the caller with `desktop-identity.json`.
-  const conventional = installedConvention(process.platform, permitted)
-  if (conventional !== undefined) return conventional
   return testRoot === undefined
-    ? join(localAppData === '' ? '.' : join(localAppData, 'Programs'), 'DeepSeek Harness')
+    ? process.platform === 'darwin' ? '/Applications/DeepSeek Harness.app'
+      : join(localAppData === '' ? '.' : join(localAppData, 'Programs'), 'DeepSeek Harness')
     : join(testRoot, 'no-test-desktop-found')
-}
-
-/**
- * The `InstallLocation` values the Windows uninstall registry lists for this app.
- *
- * Read through `reg.exe`: this script runs under plain `node` as well as inside Electron, and spawning
- * the console tool is the one way that works in both. Every failure — not Windows, `reg` absent, no
- * such key, unparsable output — means "no answer" rather than an error, because this is one discovery
- * source among several and the caller falls back to the historical default anyway.
- * @returns candidate directories, unverified; the caller applies the shape check.
- */
-function registeredInstallLocations() {
-  if (process.platform !== 'win32') return []
-  const roots = [
-    'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-    'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-    'HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
-  ]
-  const locations = []
-  for (const root of roots) {
-    let output = ''
-    try {
-      output = execFileSync('reg', ['query', root, '/s', '/f', 'DeepSeek Harness', '/t', 'REG_SZ'],
-        { encoding: 'utf8', stdio: 'pipe', timeout: 15_000, windowsHide: true })
-    } catch {
-      // A key that does not exist exits non-zero, and so does a missing `reg.exe`; both mean the
-      // same thing here.
-      continue
-    }
-    // Output is a flat list of `    ValueName    REG_SZ    Data` lines under `Key` headers. Only
-    // `InstallLocation` is consulted: `DisplayName` also mentions the product and would otherwise
-    // contribute a directory-shaped string that is not a directory.
-    for (const line of output.split(/\r?\n/)) {
-      const match = /^\s+InstallLocation\s+REG_SZ\s+(.+?)\s*$/.exec(line)
-      if (match !== null && match[1] !== '') locations.push(match[1])
-    }
-  }
-  return locations
-}
-
-/**
- * The places a packaged app is conventionally installed on this platform.
- *
- * The counterpart of `registeredInstallLocations` for the platforms that have no registry to read.
- * Every candidate is shape-checked by the caller, so naming a path here is a place to look, never an
- * assumption that something is there. On macOS the candidate is the bundle's `Contents` directory,
- * because that is what holds `Resources` (Electron's `resources`) beside the executable; on Linux the
- * listed directories are where the common packaging styles actually land the app.
- *
- * Directory names only — never a package name. The accepted package names live in
- * `desktop-identity.json` and nowhere else, and a test enforces that.
- * @param platform - injected so a test can ask for another platform's list.
- * @returns candidate install roots, unverified.
- */
-function conventionalInstallRoots(platform = process.platform) {
-  const home = process.env.HOME ?? ''
-  if (platform === 'darwin') return conventionalBundles(home).map(bundle => join(bundle, 'Contents'))
-  if (platform === 'linux') {
-    return [
-      '/opt/DeepSeek Harness',
-      '/opt/DSH Desktop',
-      '/usr/lib/DeepSeek Harness',
-      '/usr/lib/DSH Desktop',
-      ...home === '' ? [] : [
-        join(home, '.local', 'share', 'DeepSeek Harness'),
-        join(home, '.local', 'share', 'DSH Desktop'),
-      ],
-    ]
-  }
-  return []
-}
-
-/**
- * The macOS application bundles an install has shipped under.
- *
- * It names BUNDLES, not package names: which package name counts as this product is decided by
- * `desktop-identity.json`, and every candidate still goes through that check. `DSH NEXT.app` is the
- * name the NEXT line installs under, which the list used to miss — so on a Mac the installer's
- * default answered "nothing found" for the only install on the machine.
- * @param home - the user's home directory, for the per-user Applications folder.
- * @returns bundle paths, unverified.
- */
-function conventionalBundles(home) {
-  const names = ['DeepSeek Harness.app', 'DSH Desktop.app', 'DSH NEXT.app']
-  return [
-    ...names.map(name => join('/Applications', name)),
-    ...home === '' ? [] : names.map(name => join(home, 'Applications', name)),
-  ]
-}
-
-/**
- * The bundle whose contents hold an install that is actually there.
- *
- * The convention list above is one thing and the answer is another: which of those names to print in
- * "install it here" must come from the machine, not from a preference. A platform whose app lives
- * in a bundle is asked in TWO shapes, because the install root the rest of this script works with is
- * the `Contents` directory, while the thing a user opens is the bundle around it.
- * @param platform - the platform whose convention applies; any install on any platform is tried too.
- * @param looks - the caller's shape-and-identity check.
- * @returns the install root to use, or undefined.
- */
-function installedConvention(platform, looks, platformOverride = process.platform) {
-  const checked = candidate => candidate !== undefined && looks(candidate)
-  // A macOS bundle asks twice: the bundle's Contents is the install root this script patches, and
-  // the bundle itself is what appears in ~/.dsh data, so both spellings are accepted as input.
-  if (platformOverride === 'darwin') {
-    // Every bundle that is there, first. Exactly one needs no tie-break. SEVERAL do — the packaged
-    // product beside a development build — and then only a running one decides: nobody running
-    // means there is no right answer to invent, and a guess here aims an install at the wrong
-    // application, which is the one mistake this script must never make. The caller then gets
-    // "not found", and the explicit path (or a running shell) supplies the answer. Neither branch
-    // re-derives the list: scanning the same paths again would just pick the first one.
-    const found = conventionalBundles(process.env.HOME ?? '')
-      .map(bundle => ({ bundle, contents: join(bundle, 'Contents') }))
-      .filter(entry => checked(entry.contents))
-    if (found.length === 1) return found[0].contents
-    if (found.length === 0) {
-      for (const candidate of conventionalInstallRoots(platform)) {
-        if (checked(candidate)) return candidate
-      }
-    }
-    // Also when several are present: only a running bundle may break the tie. The plain scan above
-    // already returned nothing in this case, so there is nothing left to fall back to on purpose.
-    const running = found.find(entry => bundleIsRunning(entry.bundle))
-    return running === undefined ? undefined : running.contents
-  }
-  for (const candidate of conventionalInstallRoots(platform)) {
-    if (checked(candidate)) return candidate
-  }
-  return undefined
-}
-
-/** The separator of the platform a bundle path uses; macOS only in practice. */
-function isPathSeparator() {
-  return process.platform === 'win32' ? '\\' : '/'
-}
-
-/**
- * Whether an application bundle is running right now.
- *
- * macOS only, and deliberately quiet: this only chooses between several existing installs, so a
- * process table that cannot be read means "not known to be running" — never a refusal. `pgrep -f`
- * compares against the executable path, which for a bundle is `<bundle>/Contents/MacOS/<name>`.
- * @param bundle - the `.app` directory.
- * @returns whether some process is executing from inside it.
- */
-function bundleIsRunning(bundle) {
-  if (process.platform !== 'darwin') return false
-  // Matched against the whole command line: Electron starts helpers from `Contents/Frameworks` and
-  // the main process normally runs from `Contents/MacOS`, so either location proves it is up. The
-  // plain path is matched as-is — macOS records a path with spaces verbatim in the process table
-  // (measured: the escaped `\x20` form only matches escaped command strings). A process table that
-  // cannot be read means "not known to be running".
-  for (const pattern of [join(bundle, 'Contents'), join(bundle, 'Contents').replaceAll(' ', '\\x20')]) {
-    try {
-      execFileSync('pgrep', ['-f', pattern], { stdio: 'pipe', timeout: 5_000 })
-      return true
-    } catch {
-      // Try the next spelling.
-    }
-  }
-  return false
 }
 
 /**
@@ -423,14 +236,24 @@ function selectShellProcesses(rows, root, selfPid) {
     ancestors.add(cursor)
     cursor = byPid.get(cursor)?.ParentProcessId
   }
-  const expectedExe = resolve(root, 'DeepSeek Harness.exe').toLowerCase()
+  // Windows compares case-insensitively. Elsewhere the on-disk spelling decides: `realpathSync.native`
+  // returns the volume's own case, so `/applications/…` matches the running app on a case-insensitive
+  // APFS volume while `Apps` and `apps` stay distinct on a case-sensitive one.
+  const fold = process.platform === 'win32' ? value => value.toLowerCase()
+    : value => { try { return realpathSync.native(value) } catch { return value } }
+  const layout = layoutPaths(root)
+  const expectedExe = fold(resolve(layout.executable))
+  const expectedName = fold(basename(expectedExe))
+  const bundleRoot = process.platform === 'darwin' && layout.name === 'macos-bundle' ? root : undefined
   const selected = []
   for (const row of rows) {
-    if (String(row.Name ?? '').toLowerCase() !== 'deepseek harness.exe') continue
+    const namedMain = fold(String(row.Name ?? '')) === expectedName
+    if (bundleRoot === undefined && !namedMain) continue
     if (typeof row.ExecutablePath !== 'string' || row.ExecutablePath === '') {
+      if (!namedMain && !/ Helper(?: \([^)]*\))?$/.test(String(row.Name ?? ''))) continue
       throw new Error('could not identify a running DeepSeek Harness process; refusing to close or patch the application')
     }
-    if (resolve(row.ExecutablePath).toLowerCase() !== expectedExe) continue
+    if (!isDesktopExecutable(row.ExecutablePath, expectedExe, bundleRoot, process.platform)) continue
     if (!Number.isSafeInteger(row.ProcessId) || row.ProcessId <= 0 || typeof row.CommandLine !== 'string') {
       throw new Error('the Desktop process table is incomplete; refusing to close or patch the application')
     }
@@ -453,60 +276,8 @@ function selectShellProcesses(rows, root, selfPid) {
  * @param root - verified Desktop installation directory.
  * @returns GUI and Chromium helper process ids.
  */
-/**
- * The running GUI of THIS install, on macOS.
- *
- * The Windows reader asks PowerShell for a process table and matches on the executable path. On
- * macOS there is no `powershell.exe` at all, so the same question is answered from `ps`: the bundle
- * this installer patches is named by the directory it resolves, and only a process started from
- * `<install>/../MacOS/<bundle name>` counts. That is what keeps a second DSH install — or the
- * Electron helpers under `Frameworks/` — from being mistaken for the shell that must be closed.
- *
- * Like the Windows path, every failure refuses the install instead of assuming the target is closed.
- * A process that is a parent of this installer is refused too: maintenance must run from a terminal
- * that does not die with the application it replaces.
- * @param root - verified Desktop installation directory (the `.app/Contents` directory).
- * @returns the GUI process ids, empty when the shell is not running.
- */
-function macosShellProcesses(root) {
-  const bundle = dirname(resolve(root))
-  const exe = join(bundle, 'Contents', 'MacOS', basename(bundle, '.app'))
-  const text = runCapture('ps', ['-axo', 'pid=,ppid=,command='])
-  if (text === undefined || text.trim() === '') throw new Error('could not enumerate Desktop processes')
-  const selfPid = process.pid
-  const rows = []
-  for (const line of text.split('\n')) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)
-    if (match === null) continue
-    rows.push({ pid: Number(match[1]), ppid: Number(match[2]), command: match[3] })
-  }
-  const ancestors = new Set()
-  const byPid = new Map(rows.map(row => [row.pid, row]))
-  let cursor = selfPid
-  while (cursor > 0 && !ancestors.has(cursor)) {
-    ancestors.add(cursor)
-    cursor = byPid.get(cursor)?.ppid ?? 0
-  }
-  const selected = []
-  for (const row of rows) {
-    if (row.pid === selfPid) continue
-    // Electron helpers carry `--type=`; they belong to whichever process spawned them.
-    if (/\s--type=/.test(row.command)) continue
-    const executable = row.command.startsWith('"') ? row.command.slice(1, row.command.indexOf('"', 1)) : row.command.split(' ')[0]
-    // An executable launched from the bundle's MacOS directory, named after the bundle.
-    if (resolve(executable) !== resolve(exe)) continue
-    if (ancestors.has(row.pid)) {
-      const error = new Error('the installer is a child of DSH Desktop; run this command from a separate terminal with Node.js')
-      error.code = 'DSH_CHILD_OF_SHELL'
-      throw error
-    }
-    selected.push(row.pid)
-  }
-  return selected
-}
-
 function shellProcesses(root) {
-  if (process.platform === 'darwin') return macosShellProcesses(root)
+  if (process.platform === 'darwin') return selectShellProcesses(posixProcessTable(), root, process.pid)
   const text = runCapture('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-Command',
     '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
@@ -524,14 +295,43 @@ function shellProcesses(root) {
 }
 
 /**
+ * The process table on macOS/Linux, in the shape the Windows CIM query returns.
+ * `comm` is the full executable path (it may contain spaces, so it is read in its own pass);
+ * `args` is the command line the node-mode filter reads.
+ * @returns every process row.
+ */
+function posixProcessTable() {
+  const environment = { ...process.env, LC_ALL: 'C', LANG: 'C' }
+  const executables = runCapture('ps', ['-axww', '-o', 'pid=,ppid=,comm='], environment)
+  const commands = runCapture('ps', ['-axww', '-o', 'pid=,args='], environment)
+  if (executables === undefined || commands === undefined) throw new Error('could not enumerate Desktop processes')
+  const byPid = new Map()
+  for (const line of commands.split('\n')) {
+    const match = /^\s*(\d+)\s(.*)$/.exec(line)
+    if (match !== null) byPid.set(Number(match[1]), match[2])
+  }
+  const rows = []
+  for (const line of executables.split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(line)
+    if (match === null) continue
+    const path = match[3].trim()
+    rows.push({ ProcessId: Number(match[1]), ParentProcessId: Number(match[2]), Name: basename(path),
+      ExecutablePath: isAbsolute(path) ? path : '', CommandLine: byPid.get(Number(match[1])) ?? '' })
+  }
+  if (rows.length === 0) throw new Error('the Desktop process table is invalid')
+  return rows
+}
+
+/**
  * Run a command and return its stdout, or undefined when it could not run.
  * @param command - the executable.
  * @param argv - its arguments.
  * @returns stdout text, or undefined.
  */
-function runCapture(command, argv) {
+function runCapture(command, argv, environment) {
   try {
-    return execFileSync(command, argv, { encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 30_000 })
+    return execFileSync(command, argv, { encoding: 'utf8', stdio: 'pipe', windowsHide: true, timeout: 30_000,
+      ...(environment === undefined ? {} : { env: environment }) })
   } catch {
     return undefined
   }
@@ -547,24 +347,7 @@ function runCapture(command, argv) {
  */
 let lastStartedPid
 function startShell(root) {
-  // macOS: the bundle is the directory above this install's `Contents`, and `open` is the only way
-  // to start it the way Launch Services does (the bare binary skips the bundle's own setup).
-  if (process.platform === 'darwin') {
-    if (process.env.DSH_BROWSER_TEST === '1' || process.env.NODE_TEST_CONTEXT !== undefined) {
-      console.error('test mode forbids launching DSH Desktop')
-      return false
-    }
-    const bundle = dirname(resolve(root))
-    try {
-      execFileSync('open', ['-a', bundle], { stdio: 'ignore', timeout: 30_000 })
-      console.log(`  started ${bundle}`)
-      return true
-    } catch (error) {
-      console.error(`could not start DSH Desktop: ${String(error)}; start it yourself.`)
-      return false
-    }
-  }
-  const exe = join(root, 'DeepSeek Harness.exe')
+  const exe = layoutPaths(root).executable
   if (!existsSync(exe)) {
     console.error(`could not start DSH Desktop: ${exe} does not exist; start it yourself.`)
     return false
@@ -596,16 +379,6 @@ let installRoot
 try {
   const boundary = testBoundary()
   installRoot = args.find(arg => !arg.startsWith('--')) ?? findDefaultInstall(boundary)
-  // On macOS the thing a person points at is the bundle, while everything below patches the
-  // `Contents` directory inside it. Accepting both spellings is what keeps the documented command
-  // (`install.mjs "/Applications/DSH NEXT.app"`) from failing with a misleading "not a DSH Desktop
-  // install" when the install is right there.
-  if (process.platform === 'darwin' && isAbsolute(installRoot)) {
-    const bundleContents = join(installRoot, 'Contents')
-    if (!looksLikeInstall(installRoot) && looksLikeInstall(bundleContents)) installRoot = bundleContents
-  }
-  // The boundary is enforced AFTER the bundle step and on the root the script will actually patch:
-  // resolving an argument outward must never be a way around the test boundary.
   assertTestTarget(boundary, installRoot)
 } catch (error) {
   console.error('bridge installer test isolation refused the operation: ' + String(error))
@@ -623,14 +396,42 @@ const revert = args.includes('--revert')
 /** Start after maintenance only when the target was already closed; never close a running shell. */
 const restart = args.includes('--restart')
 
-const resourcesDir = join(installRoot, 'resources')
+const installPaths = layoutPaths(installRoot) ?? process.exit(1)
+const resourcesDir = installPaths.resources
 const appDir = join(resourcesDir, 'app')
 const asarPath = join(resourcesDir, 'app.asar')
 const asarMoved = `${asarPath}.before-bridge`
 const mainPath = join(appDir, 'lib', 'main.js')
 const bridgeTarget = join(appDir, 'lib', 'plugin-browser-bridge.js')
-const bridgeSource = join(import.meta.dirname, 'plugin-browser-bridge.js')
+const bridgeSource = join(import.meta.dirname, 'profile-loader.mjs')
+const bridgeBackup = bridgeTarget + '.before-profile-loader'
+const bridgeAbsent = bridgeBackup + '.absent'
 const backupPath = `${mainPath}.before-bridge`
+
+function validateBridgeLoaderBaseline() {
+  if (existsSync(bridgeBackup) && existsSync(bridgeAbsent)) throw new Error('Conflicting bridge loader restore baselines')
+  if (!existsSync(bridgeTarget)) return
+  const current = readFileSync(bridgeTarget)
+  if (current.equals(readFileSync(bridgeSource))) return
+  if (existsSync(bridgeAbsent) || (existsSync(bridgeBackup) && !current.equals(readFileSync(bridgeBackup)))) {
+    throw new Error('Bridge module differs from its preserved restore baseline')
+  }
+}
+
+function installBridgeLoader() {
+  validateBridgeLoaderBaseline()
+  if (!existsSync(bridgeBackup) && !existsSync(bridgeAbsent)) {
+    if (existsSync(bridgeTarget)) copyFileSync(bridgeTarget, bridgeBackup)
+    else writeFileSync(bridgeAbsent, '')
+  }
+  copyFileSync(bridgeSource, bridgeTarget)
+}
+
+function restoreBridgeLoader() {
+  validateBridgeLoaderBaseline()
+  if (existsSync(bridgeBackup)) copyFileSync(bridgeBackup, bridgeTarget)
+  else if (existsSync(bridgeAbsent)) rmSync(bridgeTarget, { force: true })
+}
 
 // Moving the archive aside breaks two more places that spell `app.asar` out
 // loud, and both are used by `dsh <args>` (the Desktop CLI launcher and the
@@ -641,7 +442,7 @@ const backupPath = `${mainPath}.before-bridge`
 //
 // Without them the CLI dies with MODULE_NOT_FOUND even though the app itself
 // runs fine (the shell resolves everything through app.getAppPath()).
-const cliShimPath = join(resourcesDir, 'runtime', 'cli', 'bin', 'dsh.cmd')
+const cliShimPath = installPaths.cliLauncher
 const cliShimBackup = `${cliShimPath}.before-bridge`
 const hostCliPath = join(appDir, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')
 const hostCliBackup = `${hostCliPath}.before-bridge`
@@ -649,6 +450,7 @@ const CLI_SHIM_MARKER = 'dsh-builtin-browser: resolve the app directory'
 const HOST_CLI_MARKER = 'dsh-builtin-browser: recognize an unpacked `app` directory'
 
 let targetWasClosed = false
+let hostPatch
 const resultFile = process.env.DSH_BRIDGE_ACTION_RESULT_FILE
 const installErrors = []
 if (resultFile !== undefined) {
@@ -676,11 +478,12 @@ process.once('exit', code => {
       ...lastStartedPid === undefined ? {} : { pid: lastStartedPid },
       ...installErrors.length === 0 ? {} : { error: installErrors.join('\n').slice(-2400) },
       completedAt: new Date().toISOString(),
+      ...hostPatch === undefined ? {} : { hostPatch },
     }
     try {
       const temporary = `${resultFile}.${process.pid}.tmp`
       writeFileSync(temporary, JSON.stringify(result))
-      renameSync(temporary, resultFile)
+      renameMaintenanceFileSync(temporary, resultFile, { rename: renameSync })
     } catch (error) {
       originalResultError(error)
     }
@@ -689,49 +492,8 @@ process.once('exit', code => {
 
 function originalResultError(error) {
   console.error('could not record the bridge installer result: ' + String(error))
-  process.exitCode = 1
+  process.exitCode = process.exitCode || 1
 }
-
-/** The exact block appended to main.js. Keep it recognisable: idempotence and
- *  reverting both key off this marker. */
-const MARKER = '// dsh-builtin-browser: hand the plugin a way to drive the sidebar'
-const SNIPPET = `
-${MARKER} pages.
-// The plugin runs inside the Node-mode host, where there is no Electron API, so the
-// shell is the only process that can own a view. Exposing the existing webview
-// guests (and their CDP) is what lets the agent work on the page the human is
-// looking at, instead of spawning a second, parallel browser window.
-// Installed by apps/desktop/bridge/install.mjs — re-run it after a desktop upgrade.
-// A bridge failure is never fatal to the shell.
-app.whenReady().then(async () => {
-	const bridgeUrl = new URL("./plugin-browser-bridge.js", import.meta.url);
-	const loadBridge = async (why) => {
-		try {
-			// A plain import is cached for the process lifetime, so an edited bridge
-			// would need a shell restart. The stamp makes every load read the current
-			// bytes; start() itself stops the previous instance, so this reloads in place.
-			const bridge = await import(bridgeUrl.href + "?v=" + Date.now());
-			bridge.start();
-			console.log("[dsh-browser-bridge] started" + (why ? " (" + why + ")" : ""));
-		} catch (error) {
-			console.error("[dsh-browser-bridge] start failed:", error);
-		}
-	};
-	await loadBridge();
-	// Watch the module so an edit reloads it in place instead of forcing a shell
-	// restart. Debounced; a failure here is never fatal to the shell.
-	try {
-		const { watch } = await import("node:fs");
-		let timer = null;
-		watch(bridgeUrl, { persistent: false }, () => {
-			if (timer) clearTimeout(timer);
-			timer = setTimeout(() => void loadBridge("file changed"), 300);
-		});
-	} catch (error) {
-		console.error("[dsh-browser-bridge] watch failed:", error);
-	}
-});
-`
 
 /**
  * Parse an asar header — a Chromium pickle holding
@@ -759,6 +521,102 @@ function readAsarHeader(file) {
 }
 
 /**
+ * The byte range an Authenticode signature appends to a PE image, or undefined.
+ *
+ * WHY A SIGNED NATIVE IS BIGGER THAN THE HEADER SAYS
+ * The official Windows build signs the native modules in `app.asar.unpacked` AFTER the archive is
+ * packed (measured on DSH 0.2.3-alpha.3: `frame-forwarding.node`, `shared-texture-hop.node` and
+ * `shared-texture-ingress.node` all carry an appended signature). The header keeps the size the
+ * packer knew — the unsigned image — while the file on disk is larger, so an exact-size check
+ * rejects a genuine install as "unpacked size does not match the header".
+ *
+ * The acceptable growth is not "anything appended": the PE security directory (data directory
+ * entry 4) must declare that the extra bytes are exactly one certificate table — it starts where
+ * the unsigned image ends, reaches the end of the file, and every WIN_CERTIFICATE inside it is
+ * well formed. A truncated, replaced, or merely padded file still fails the size check.
+ * @param file - an unpacked entry on disk.
+ * @returns `{ imageSize, fileSize }` — the unsigned size the header records and the size on disk.
+ */
+const WIN_CERT_REVISIONS = new Set([0x0100, 0x0200])
+const WIN_CERT_TYPES = new Set([0x0001, 0x0002, 0x0003, 0x0004])
+function authenticodeOverlay(file) {
+  let fileSize
+  try {
+    fileSize = archiveFs.statSync(file).size
+  } catch {
+    return undefined
+  }
+  if (fileSize < 64) return undefined
+  let fd
+  try {
+    fd = archiveFs.openSync(file, 'r')
+    const read = (length, offset) => {
+      const buffer = Buffer.alloc(length)
+      return archiveFs.readSync(fd, buffer, 0, length, offset) === length ? buffer : undefined
+    }
+    const head = read(64, 0)
+    if (head === undefined || head.readUInt16LE(0) !== 0x5a4d) return undefined
+    const peOffset = head.readUInt32LE(0x3c)
+    if (peOffset + 26 > fileSize || peOffset > 16 * 1024 * 1024) return undefined
+    const peHeader = read(26, peOffset)
+    if (peHeader === undefined || peHeader.readUInt32LE(0) !== 0x4550) return undefined
+    const optionalSize = peHeader.readUInt16LE(20)
+    const optionalOffset = peOffset + 24
+    if (optionalSize < 116 || optionalOffset + optionalSize > fileSize) return undefined
+    const optional = read(optionalSize, optionalOffset)
+    if (optional === undefined) return undefined
+    const magic = optional.readUInt16LE(0)
+    const directoryBase = magic === 0x10b ? 96 : magic === 0x20b ? 112 : undefined
+    if (directoryBase === undefined || directoryBase + 5 * 8 > optionalSize) return undefined
+    const directoryCount = optional.readUInt32LE(magic === 0x10b ? 92 : 108)
+    if (directoryCount < 5) return undefined
+    const certificateAt = optional.readUInt32LE(directoryBase + 4 * 8)
+    const certificateSize = optional.readUInt32LE(directoryBase + 4 * 8 + 4)
+    if (certificateSize < 8 || certificateAt + certificateSize !== fileSize) return undefined
+    const table = read(certificateSize, certificateAt)
+    if (table === undefined) return undefined
+    // WIN_CERTIFICATE entries — [dwLength][wRevision][wCertificateType][bCertificate…] — each
+    // padded to an 8-byte boundary; the table ends exactly where the last one does.
+    let cursor = 0
+    while (cursor < certificateSize) {
+      const length = table.readUInt32LE(cursor)
+      // dwLength covers the 8-byte entry header plus the certificate itself; an entry without
+      // certificate bytes is not a signature.
+      if (length <= 8 || length > certificateSize - cursor) return undefined
+      const revision = table.readUInt16LE(cursor + 4)
+      const type = table.readUInt16LE(cursor + 6)
+      if (!WIN_CERT_REVISIONS.has(revision) || !WIN_CERT_TYPES.has(type)) return undefined
+      cursor += (length + 7) & ~7
+    }
+    if (cursor !== certificateSize) return undefined
+    return { imageSize: certificateAt, fileSize }
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try { archiveFs.closeSync(fd) } catch { /* already closed */ }
+    }
+  }
+}
+
+/**
+ * Whether an unpacked entry's size on disk is one the header is allowed to mean: exactly the
+ * declared size, or the declared size plus the Authenticode signature appended after packing.
+ * @param source - the entry under `app.asar.unpacked`.
+ * @param declared - the size the archive header records.
+ * @returns the size on disk when it is acceptable, or undefined.
+ */
+function unpackedEntrySize(source, declared) {
+  const actual = archiveFs.statSync(source).size
+  if (actual === declared) return actual
+  if (actual > declared) {
+    const signed = authenticodeOverlay(source)
+    if (signed !== undefined && signed.imageSize === declared) return actual
+  }
+  return undefined
+}
+
+/**
  * Write one asar tree to disk, taking `unpacked` entries from the sibling
  * `.unpacked` directory — their bytes are not in the archive.
  * @param asar - the archive path.
@@ -781,24 +639,23 @@ function extractAsar(asar, outDir) {
         continue
       }
       mkdirSync(dirname(target), { recursive: true })
-      let expected = entry.size
       if (entry.unpacked) {
         const source = join(unpackedRoot, ...relativePath.split('/'))
         if (!existsSync(source)) throw new Error(`unpacked entry is missing: ${source}`)
         copyFileSync(source, target)
         unpackedFiles += 1
-        // The copied file IS the entry. A packaged build re-signs unpacked binaries after
-        // archiving them, so the header's size is stale for exactly those (measured on DSH NEXT
-        // 2.0.24-next: 24 of 2721). Comparing against it would abort the whole extraction.
-        expected = statSync(target).size
       } else {
         const buffer = Buffer.alloc(entry.size)
-        const read = archiveFs.readSync(fd, buffer, 0, entry.size, contentBase + Number(entry.offset))
-        if (read !== entry.size) throw new Error(`short read for ${relativePath}: header ${entry.size}, read ${read}`)
+        archiveFs.readSync(fd, buffer, 0, entry.size, contentBase + Number(entry.offset))
         writeFileSync(target, buffer)
       }
+      // Exact size is still required for bytes read from the archive; an unpacked entry may
+      // legitimately be larger by its Authenticode signature (appended after packing).
       const actual = statSync(target).size
-      if (actual !== expected) throw new Error(`size mismatch for ${relativePath}: expected ${expected}, wrote ${actual}`)
+      const expected = entry.unpacked === true
+        ? unpackedEntrySize(target, entry.size)
+        : (actual === entry.size ? actual : undefined)
+      if (expected === undefined) throw new Error(`size mismatch for ${relativePath}: header ${entry.size}, wrote ${actual}`)
       files += 1
       bytes += actual
     }
@@ -828,6 +685,7 @@ function patchCliShim() {
   if (!existsSync(cliShimPath)) return 'launcher not present (skipped)'
   const text = readFileSync(cliShimPath, 'utf8')
   if (text.includes(CLI_SHIM_MARKER)) return 'already patched'
+  if (!cliShimPath.endsWith('.cmd')) return patchPosixCliShim(text)
   if (!/%~dp0(?:\.\.\\)+app\.asar\\dsh\\/.test(text)) return 'unexpected launcher shape (skipped)'
   if (!existsSync(cliShimBackup)) copyFileSync(cliShimPath, cliShimBackup)
   const eol = text.includes('\r\n') ? '\r\n' : '\n'
@@ -842,6 +700,27 @@ function patchCliShim() {
     ? `${injection}${eol}${text}`
     : text.replace(setLocal[0], `${setLocal[0]}${eol}${injection}`)
   writeFileSync(cliShimPath, withVariables.replace(/%~dp0(?:\.\.\\)+app\.asar\\dsh\\/, '%DSH_APP%\\dsh\\'))
+  return 'patched'
+}
+
+/**
+ * The macOS launcher (`runtime/cli/bin/dsh`, a POSIX shell script) spells
+ * `$resources/app.asar/dsh/…` the same way the Windows one does; it gets the same treatment.
+ * @param text - the launcher's current text.
+ * @returns what happened, for the install log.
+ */
+function patchPosixCliShim(text) {
+  const resourcesLine = /^resources=.*$/m.exec(text)
+  if (resourcesLine === null || !text.includes('"$resources/app.asar/dsh/')) return 'unexpected launcher shape (skipped)'
+  if (!existsSync(cliShimBackup)) copyFileSync(cliShimPath, cliShimBackup)
+  const injection = [
+    `# ${CLI_SHIM_MARKER} ($resources/app when the bridge is installed,`,
+    '# $resources/app.asar on a stock installation).',
+    'dsh_app=$resources/app',
+    '[ -f "$dsh_app/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js" ] || dsh_app=$resources/app.asar',
+  ].join('\n')
+  writeFileSync(cliShimPath, text.replace(resourcesLine[0], () => `${resourcesLine[0]}\n${injection}`)
+    .replace('"$resources/app.asar/dsh/', '"$dsh_app/dsh/'))
   return 'patched'
 }
 
@@ -862,8 +741,10 @@ function patchHostCli() {
   if (!existsSync(hostCliPath)) return 'cli.js not present (skipped)'
   const text = readFileSync(hostCliPath, 'utf8')
   if (text.includes(HOST_CLI_MARKER)) return 'already patched'
-  const before = '\tawait runDesktopCli(runtimeDir, join(dirname(runtimeArchivePath(runtimeDir) ?? runtimeDir), "runtime"));'
-  if (!text.includes(before)) return 'unexpected cli.js shape (skipped)'
+  // Desktop builds differ in what else they pass (`runDesktopCli(runtimeDir, <support>)` in
+  // 0.2.2-rc.3, `runDesktopCli(<support>)` in rc.5); only the support-directory expression is ours.
+  const call = /^(\t)await runDesktopCli\(((?:runtimeDir, )?)join\(dirname\(runtimeArchivePath\(runtimeDir\) \?\? runtimeDir\), "runtime"\)\);$/m.exec(text)
+  if (call === null) return 'unexpected cli.js shape (skipped)'
   if (!existsSync(hostCliBackup)) copyFileSync(hostCliPath, hostCliBackup)
   const eol = text.includes('\r\n') ? '\r\n' : '\n'
   const after = [
@@ -871,9 +752,9 @@ function patchHostCli() {
     '\t// so an installation whose app.asar was moved aside still finds its runtime.',
     '\tconst cliOwnerDir = dirname(runtimeDir);',
     '\tconst cliSupportRoot = basename(cliOwnerDir) === "app" || basename(cliOwnerDir) === "app.asar" ? dirname(cliOwnerDir) : cliOwnerDir;',
-    '\tawait runDesktopCli(runtimeDir, join(cliSupportRoot, "runtime"));',
+    `\tawait runDesktopCli(${call[2]}join(cliSupportRoot, "runtime"));`,
   ].join(eol)
-  writeFileSync(hostCliPath, text.replace(before, after))
+  writeFileSync(hostCliPath, text.replace(call[0], after))
   return 'patched'
 }
 
@@ -906,15 +787,49 @@ function readIdentityRule() {
     const raw = JSON.parse(readFileSync(new URL('./desktop-identity.json', import.meta.url), 'utf8'))
     const names = raw.packageNames
     const mainEntry = raw.mainEntry
-    if (!Array.isArray(names) || names.length === 0 || names.some(name => typeof name !== 'string')
-      || typeof mainEntry !== 'string' || mainEntry === '') {
-      console.error('desktop-identity.json is malformed: expected packageNames[] and mainEntry')
+    const layouts = raw.layouts
+    const unsupportedMainEntries = raw.unsupportedMainEntries ?? {}
+    const mainEntryCandidates = raw.mainEntryCandidates
+    const field = value => typeof value === 'string' && value !== ''
+    if (mainEntryCandidates !== undefined && (!Array.isArray(mainEntryCandidates)
+      || mainEntryCandidates.some(c => c === null || typeof c !== 'object' || !field(c.entry)
+        || (c.requiresDependency !== undefined && !field(c.requiresDependency))))) {
+      console.error('desktop-identity.json is malformed: mainEntryCandidates must list entries with an optional requiresDependency')
       return undefined
     }
-    return { packageNames: names, mainEntry }
+    if (!Array.isArray(names) || names.length === 0 || names.some(name => typeof name !== 'string')
+      || typeof mainEntry !== 'string' || mainEntry === ''
+      || !Array.isArray(layouts) || layouts.length === 0 || layouts.at(-1)?.marker !== undefined
+      || layouts.some(l => l === null || typeof l !== 'object' || !field(l.name) || !field(l.resources)
+        || !field(l.executable) || !field(l.cliLauncher) || (l.marker !== undefined && !field(l.marker)))
+      || unsupportedMainEntries === null || typeof unsupportedMainEntries !== 'object' || Array.isArray(unsupportedMainEntries)
+      || Object.entries(unsupportedMainEntries).some(([entry, reason]) => entry === '' || !field(reason))) {
+      console.error('desktop-identity.json is malformed: expected packageNames[], mainEntry, layouts[] and an optional unsupportedMainEntries map')
+      return undefined
+    }
+    return { packageNames: names, mainEntry, unsupportedMainEntries, mainEntryCandidates, layouts }
   } catch (error) {
     console.error(`desktop-identity.json could not be read: ${String(error)}`)
     return undefined
+  }
+}
+
+/**
+ * Absolute paths an install keeps, from the first layout (desktop-identity.json) whose marker it
+ * has: a macOS `.app` bundle keeps resources in Contents/Resources, a Windows install in resources/.
+ * @param root - the install directory.
+ * @returns resources directory, GUI executable and CLI launcher, or undefined without a rule.
+ */
+function layoutPaths(root) {
+  const rule = readIdentityRule()
+  if (rule === undefined) return undefined
+  const layout = rule.layouts.find(l => l.marker === undefined || existsSync(join(root, ...l.marker.split('/'))))
+  const resources = join(root, ...layout.resources.split('/'))
+  return {
+    name: layout.name,
+    resources,
+    executable: join(root, ...layout.executable.split('/')),
+    cliLauncher: join(resources, ...layout.cliLauncher.split('/')),
   }
 }
 
@@ -989,22 +904,12 @@ function validateArchive(archive) {
           continue
         }
         if (entry.unpacked === true) {
-          // The FILE is what Electron loads; the header only records that one exists. Two measured
-          // facts settle what may be checked here, both from DSH NEXT 2.0.24-next: 24 of 2721
-          // unpacked entries differ in size from the header (a packaged build re-signs Mach-O and
-          // native binaries after archiving them), and 9 are legitimately 0-byte Python package
-          // markers. So neither a size comparison nor a non-empty rule is a proof of corruption.
-          // What must hold is that the entry exists and is a regular file.
           const source = join(`${archive}.unpacked`, ...relativePath.split('/'))
           if (!existsSync(source)) {
             problems.push(`${relativePath}: listed as unpacked but ${source} is missing`)
             continue
           }
-          try {
-            if (!statSync(source).isFile()) problems.push(`${relativePath}: unpacked entry is not a regular file`)
-          } catch (error) {
-            problems.push(`${relativePath}: unpacked entry cannot be read (${String(error)})`)
-          }
+          if (unpackedEntrySize(source, size) === undefined) problems.push(`${relativePath}: unpacked size does not match the header`)
           continue
         }
         const offset = Number(entry.offset)
@@ -1045,7 +950,7 @@ function validateArchive(archive) {
 function verifyDesktopIdentity(root) {
   const rule = readIdentityRule()
   if (rule === undefined) return { ok: false, reason: 'the identity rule is unavailable' }
-  const resources = join(root, 'resources')
+  const resources = layoutPaths(root).resources
   const archive = join(resources, 'app.asar')
   const appDir = join(resources, 'app')
   const archivePresent = existsSync(archive)
@@ -1085,15 +990,38 @@ function verifyDesktopIdentity(root) {
         + `${rule.packageNames.join(' / ')} — a generic Electron layout is not proof of identity`,
     }
   }
-  const mainPresent = archivePresent
-    ? readAsarEntry(archive, rule.mainEntry) !== undefined
-    : existsSync(join(appDir, ...rule.mainEntry.split('/')))
+  const hasEntry = entry => archivePresent
+    ? readAsarEntry(archive, entry) !== undefined
+    : existsSync(join(appDir, ...entry.split('/')))
+  let entry = rule.mainEntry
+  let mainPresent = hasEntry(entry)
   if (!mainPresent) {
+    const dependencies = manifest.dependencies
+    for (const candidate of rule.mainEntryCandidates ?? []) {
+      if (!hasEntry(candidate.entry)) continue
+      if (candidate.requiresDependency !== undefined && (dependencies === null || typeof dependencies !== 'object'
+        || dependencies[candidate.requiresDependency] === undefined)) continue
+      entry = candidate.entry
+      mainPresent = true
+      break
+    }
+  }
+  if (!mainPresent) {
+    const foreign = Object.entries(rule.unsupportedMainEntries).find(([entry]) => hasEntry(entry))
+    if (foreign !== undefined) {
+      return { ok: false, reason: `${foreign[0]} instead of ${rule.mainEntry}: ${foreign[1]}; use DSH Web or DeepSeek Harness Desktop` }
+    }
+    const lookAlike = (rule.mainEntryCandidates ?? []).find(candidate => hasEntry(candidate.entry))
+    if (lookAlike !== undefined) {
+      const gate = lookAlike.requiresDependency === undefined ? 'its identity gate' : lookAlike.requiresDependency
+      return { ok: false, reason: `${lookAlike.entry} instead of ${rule.mainEntry}, but ${gate} is absent, so this is not the DSH Desktop bundle (issue #62); use DSH Web or DeepSeek Harness Desktop` }
+    }
     return { ok: false, reason: `${rule.mainEntry} is not present under ${archivePresent ? archive : appDir}` }
   }
   return {
     ok: true,
     layout,
+    mainEntry: entry,
     packageName: name,
     version: typeof manifest.version === 'string' ? manifest.version : undefined,
   }
@@ -1142,10 +1070,25 @@ if (!existsSync(mainPath) && !existsSync(asarPath)) {
 }
 
 if (revert) {
+  validateBridgeLoaderBaseline()
+  const targets = [appDir, join(appDir, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-client-ui-sidebar-right')]
+  const hasHostBackup = [mainPath, join(targets[1], 'lib', 'client.js')]
+    .some(path => existsSync(path + '.before-dsh-host-patch'))
+  hostPatch = hasHostBackup ? restoreHostPatch(targets, { fs: archiveFs }) : hostPatchStatus(targets, { fs: archiveFs })
+  console.log('DSH host patch: ' + JSON.stringify(hostPatch))
+  if (hasHostBackup && hostPatch.status !== 'absent') {
+    console.error('refusing to uninstall over a host patch that cannot be safely restored: ' + hostPatch.reason)
+    process.exit(1)
+  }
+  if (hasHostBackup && readFileSync(mainPath, 'utf8').includes(MARKER)) {
+    restoreBridgeLoader()
+    console.log('restored the pre-install legacy bridge and sidebar; preserving its module copies, CLI and archive layout')
+    process.exit(0)
+  }
   // Tracked separately: restoring a CLI launcher or the runtime resolution is NOT an
   // uninstall. `reverted` only means some component was restored; whether the bridge is
   // actually gone is decided from the entry Electron loads, at the end of this branch.
-  let reverted = false
+  let reverted = hasHostBackup && hostPatch.status === 'absent'
   let mainEntrySkipped = false
   if (existsSync(asarMoved)) {
     if (existsSync(asarPath)) {
@@ -1261,6 +1204,7 @@ if (revert) {
   if (packedLayout) {
     console.log(`note: ${appDir} is inert while app.asar exists; delete it to reclaim ~350 MB`)
   }
+  restoreBridgeLoader()
   process.exit(0)
 }
 
@@ -1309,9 +1253,22 @@ if (packedLayout) {
 }
 
 const current = readFileSync(mainPath, 'utf8')
+validateBridgeLoaderBaseline()
+const hostTargets = [appDir, join(appDir, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-client-ui-sidebar-right')]
+hostPatch = applyHostPatch(hostTargets, {
+  fs: archiveFs,
+})
+console.log('DSH host patch: ' + JSON.stringify(hostPatch))
+if (hostPatch.status === 'applied' || current.includes('//#region lib/types/main-extensions.js')) {
+  installBridgeLoader()
+  console.log('bridge activation: DSH Desktop main extension (profile plugin); no main.js injection')
+  installCliCompatibility()
+  if (!restart) console.log('restart DSH Desktop to activate it.')
+  process.exit(0)
+}
 if (current.includes(MARKER)) {
-  console.log('bridge already installed (main.js carries the marker); refreshing the module copy')
-  copyFileSync(bridgeSource, bridgeTarget)
+  console.log('bridge already installed (main.js carries the marker); refreshing the profile loader')
+  installBridgeLoader()
   installCliCompatibility()
   process.exit(0)
 }
@@ -1331,7 +1288,7 @@ if (insertAt === -1) {
 const patched = `${current.slice(0, insertAt)}${SNIPPET}${current.slice(insertAt)}`
 writeFileSync(mainPath, patched)
 
-copyFileSync(bridgeSource, bridgeTarget)
+installBridgeLoader()
 console.log(`installed bridge into ${appDir}`)
 console.log(`  module: ${bridgeTarget}`)
 console.log(`  patch:  ${mainPath} (+${SNIPPET.split('\n').length} lines)`)

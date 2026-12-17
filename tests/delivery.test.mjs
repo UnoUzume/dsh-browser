@@ -1,3 +1,4 @@
+import './helpers/register-fixture-compat-probes.mjs'
 // Delivery: a saved file handed to an MCP tool, from a setting the user owns.
 //
 // The failure this guards is the quiet one: a download that says "done" while the remote copy never
@@ -15,6 +16,7 @@ process.env.DSH_HOME = home
 mkdirSync(join(home, 'dsh-builtin-browser-host'), { recursive: true })
 
 const { apply } = await import('../lib/tool-browser/index.js')
+const { planDownloadHandoff, executeDownloadHandoff } = await import('../lib/tool-browser/download-handoff.js')
 
 /** Write the settings document this test's plugin instance will read. */
 function settings(delivery) {
@@ -28,6 +30,30 @@ const savedFile = (() => {
   writeFileSync(path, 'x'.repeat(1024))
   return path
 })()
+
+test('the download handoff seam is a standalone planner and executor', async () => {
+  const plan = planDownloadHandoff('https://example.com/report.pdf', savedFile, {
+    tool: 'upload', args: { file_path: '{path}', size: '{size}' }, onFail: 'keep-local', sites: {},
+  })
+  assert.equal(plan.tool, 'upload')
+  assert.deepEqual(plan.args, { file_path: savedFile, size: '1024' })
+  const calls = []
+  const outcome = await executeDownloadHandoff({
+    setExecutor() {},
+    execute: async input => {
+      calls.push(input)
+      return { results: [{ callId: input.calls[0].id, result: { isError: false, value: { uploaded: true } } }], additionalContexts: [], concluded: false }
+    },
+  }, plan, {
+    signal: new AbortController().signal,
+    agent: { id: 'task-seam' },
+    deferContext() {},
+    concludeTurn() {},
+  }, savedFile)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(outcome.handoff.value, { uploaded: true })
+})
+
 
 /** A context with a tools service that records the handoff call. */
 function makeContext(handoff = async () => ({ isError: false, value: { uploaded: true } }), batched = true) {
@@ -59,6 +85,8 @@ function makeContext(handoff = async () => ({ isError: false, value: { uploaded:
         return {
           open: async () => 'session-1',
           exists: () => true,
+          openUrl: async () => {},
+          snapshot: async () => ({ url: 'https://example.com/', elements: [], truncated: false }),
           download: async () => ({ path: savedFile }),
         }
       }
@@ -71,16 +99,27 @@ function makeContext(handoff = async () => ({ isError: false, value: { uploaded:
 const run = async (delivery, handoff, batched = true) => {
   settings(delivery)
   const built = makeContext(handoff, batched)
-  apply(built.ctx, {})
+  apply(built.ctx, { surface: 'tools' })
   const tool = built.registered.get('dsh_browser_download')
   const exec = { callId: 'download-1', rootCallId: 'root-1', token: Symbol('outer'), signal: new AbortController().signal, agent: { id: 'task-1' }, toolSet: { view() {} }, deferContext() {}, concludeTurn() {} }
+  await built.registered.get('dsh_browser_open').execute({ url: 'https://example.com/', surface: 'builtin' }, exec)
   const value = await tool.execute({ url: 'https://example.com/report.pdf', savePath: savedFile }, exec)
   return { value, calls: built.calls, tool, exec }
 }
 
-test('an empty tool keeps the old behaviour exactly', async () => {
+test('an empty tool keeps the download path and adds the shared receipt', async () => {
   const { value, calls } = await run({ tool: '', args: { file_path: '{path}' }, onFail: 'keep-local', sites: {} })
-  assert.deepEqual(value, { path: savedFile }, 'the result is the path and nothing else')
+  assert.deepEqual({ ...value, target: undefined }, {
+    path: savedFile,
+    ok: true,
+    action: 'download',
+    target: undefined,
+    dispatch: 'ok',
+    outcome: 'unknown',
+    next: 'continue',
+  }, 'the result is the path plus the shared mutation receipt')
+  assert.equal(value.target.url, 'https://example.com/report.pdf')
+  assert.match(value.target.pathHash, /^[a-f0-9]{12}$/u)
   assert.equal(calls.length, 0, 'nothing was handed off')
 })
 
@@ -95,6 +134,18 @@ test('a configured tool receives the file path, and both halves are reported', a
   assert.equal(value.path, savedFile, 'the local path is still reported')
   assert.equal(value.handoff.tool, 'lark_drive_upload', 'and so is the remote result')
   assert.equal(value.remoteError, undefined)
+})
+
+test('alpha.3 root registries still use the batched handoff API', async () => {
+  settings({ tool: 'upload', args: { file_path: '{path}' }, onFail: 'keep-local', sites: {} })
+  const built = makeContext(async () => ({ isError: false, value: { uploaded: true } }), true)
+  delete built.ctx.tools.setExecutor
+  built.ctx.tools.setRoot = () => {}
+  apply(built.ctx, { surface: 'tools' })
+  const exec = { callId: 'download-alpha3', signal: new AbortController().signal, agent: { id: 'task-alpha3' }, deferContext() {}, concludeTurn() {} }
+  await built.registered.get('dsh_browser_open').execute({ url: 'https://example.com/', surface: 'builtin' }, exec)
+  await built.registered.get('dsh_browser_download').execute({ url: 'https://example.com/report.pdf', savePath: savedFile }, exec)
+  assert.equal(Array.isArray(built.calls[0]?.calls), true)
 })
 
 test('a failing handoff keeps the local file and says both things', async () => {
@@ -181,7 +232,11 @@ test('caller cancellation is propagated after a receiver failure', async () => {
     throw controller.signal.reason
   })
   settings({ tool: 'upload', args: {}, onFail: 'keep-local', sites: {} })
-  apply(built.ctx, {})
+  apply(built.ctx, { surface: 'tools' })
+  await built.registered.get('dsh_browser_open').execute(
+    { url: 'https://example.com/', surface: 'builtin' },
+    { signal: controller.signal, agent: { id: 'task-cancel' } },
+  )
   await assert.rejects(
     built.registered.get('dsh_browser_download').execute(
       { url: 'https://example.com/report.pdf', savePath: savedFile },

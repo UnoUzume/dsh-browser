@@ -2,18 +2,26 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import { ElectronBrowserProvider } from '../lib/browser-electron/provider.js'
-import { DEFAULT_SETTINGS } from '../lib/browser-electron/settings-store.js'
+import { DEFAULT_SETTINGS } from '../lib/host/settings-store.js'
+import { executionAuthorityForSettings } from '../lib/compat/execution-authority.js'
 
 /** Record native browser input separately from fixed viewport inspection. */
 async function recordingProvider(onMouse = async () => {}) {
   const commands = []
   const presentations = []
+  let loaderId = 'document-1'
   const view = {
     id: 'pointer-view',
-    async sendCommand(method, params) {
-      commands.push({ method, params })
-      if (method === 'Runtime.evaluate') return { result: { value: { width: 500, height: 400 } } }
+    async sendCommand(method, params, options) {
+      commands.push({ method, params, options })
+      if (method === 'Runtime.evaluate') {
+        const expr = String(params?.expression ?? '')
+        if (expr.includes('scrollIntoView')) return { result: { value: { ok: true, x: 90, y: 120, __point: { x: 90, y: 120 } } } }
+        if (expr.includes('__dsh_agent_cursor__')) return { result: { value: true } }
+        return { result: { value: { width: 500, height: 400 } } }
+      }
       if (method === 'Input.dispatchMouseEvent') await onMouse(params)
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame-1', loaderId, url: 'https://example.test/' } } }
       return {}
     },
   }
@@ -24,13 +32,14 @@ async function recordingProvider(onMouse = async () => {}) {
     async presentView(_view, _label, options) { presentations.push(options) },
   }
   const provider = new ElectronBrowserProvider(host, {
-    settings: () => ({ ...DEFAULT_SETTINGS, ui: { ...DEFAULT_SETTINGS.ui, quiet: true } }),
-    history: { enabled: false },
+    execution: executionAuthorityForSettings(() => ({ ...DEFAULT_SETTINGS, ui: { ...DEFAULT_SETTINGS.ui, quiet: true } })),
+
   })
   const session = await provider.open('pointer-input-regression')
   return {
     provider, session, commands, presentations,
     mouse: () => commands.filter(command => command.method === 'Input.dispatchMouseEvent').map(command => command.params),
+    navigateDocument: () => { loaderId = 'document-2' },
   }
 }
 
@@ -59,6 +68,10 @@ test('native drag holds the mouse through the destination and carries quiet pres
   })
   assert.deepEqual(check.presentations, [{ quiet: true }])
   assert.equal(check.commands.some(command => String(command.params.expression).includes('dispatchEvent')), false)
+  const markers = check.commands.filter(command => String(command.params?.expression ?? '').includes('agentMouseAt'))
+  assert.equal(markers.length, 1, 'a multi-move drag does not pay an extra evaluation round trip for every move')
+  assert.deepEqual(markers[0].options, { present: false, initialize: false }, 'probe markers never initialize or present a page themselves')
+  assert.ok(check.commands.indexOf(markers[0]) < check.commands.findIndex(command => command.method === 'Input.dispatchMouseEvent'), 'the first marker is acknowledged before trusted input')
 })
 
 test('hover sends one browser pointer move without a mouse press', async () => {
@@ -108,4 +121,71 @@ test('out-of-viewport drag reports failure without pressing the mouse', async ()
   })
   assert.equal(JSON.parse(result.value).ok, false)
   assert.deepEqual(check.mouse(), [])
+})
+
+
+test('continuous pointer down/move/up keeps one trusted press across operations', async () => {
+  const check = await recordingProvider()
+  const down = await check.provider.pageOperation(check.session, { operation: 'pointer', action: 'down', x: 10, y: 20 })
+  const move = await check.provider.pageOperation(check.session, { operation: 'pointer', action: 'move', x: 60, y: 80 })
+  const up = await check.provider.pageOperation(check.session, { operation: 'pointer', action: 'up' })
+  for (const result of [down, move, up]) assert.equal(JSON.parse(result.value).ok, true)
+  assert.equal(JSON.parse(down.value).held, true)
+  assert.equal(JSON.parse(move.value).held, true)
+  assert.equal(JSON.parse(up.value).held, false)
+  assert.deepEqual(check.mouse(), [
+    { type: 'mouseMoved', x: 10, y: 20, buttons: 0 },
+    { type: 'mousePressed', x: 10, y: 20, button: 'left', buttons: 1, clickCount: 1 },
+    { type: 'mouseMoved', x: 60, y: 80, button: 'left', buttons: 1 },
+    { type: 'mouseReleased', x: 60, y: 80, button: 'left', buttons: 0, clickCount: 1 },
+  ])
+})
+
+test('continuous pointer enforces gesture state before sending input', async () => {
+  const check = await recordingProvider()
+  await assert.rejects(
+    check.provider.pageOperation(check.session, { operation: 'pointer', action: 'move', x: 10, y: 20 }),
+    error => error.code === 'BROWSER_POINTER_STATE',
+  )
+  assert.deepEqual(check.mouse(), [])
+  await check.provider.pageOperation(check.session, { operation: 'pointer', action: 'down', x: 10, y: 20 })
+  await assert.rejects(
+    check.provider.pageOperation(check.session, { operation: 'pointer', action: 'down', x: 30, y: 40 }),
+    error => error.code === 'BROWSER_POINTER_STATE',
+  )
+  assert.deepEqual(check.mouse().map(event => event.type), ['mouseMoved', 'mousePressed'])
+  await check.provider.pageOperation(check.session, { operation: 'pointer', action: 'up' })
+})
+
+
+test('a document change invalidates a held pointer before the next move', async () => {
+  const check = await recordingProvider()
+  await check.provider.pageOperation(check.session, { operation: 'pointer', action: 'down', x: 10, y: 20 })
+  check.navigateDocument()
+  await assert.rejects(
+    check.provider.pageOperation(check.session, { operation: 'pointer', action: 'move', x: 30, y: 40 }),
+    error => error.code === 'BROWSER_POINTER_STATE' && /document changed/.test(error.message),
+  )
+  assert.deepEqual(check.mouse().at(-1), {
+    type: 'mouseReleased', x: 10, y: 20, button: 'left', buttons: 0, clickCount: 1,
+  })
+})
+
+test('click settles cursor paint before mouseMoved/mousePressed/mouseReleased and waits for scroll frames', async () => {
+  const check = await recordingProvider()
+  await check.provider.click(check.session, { target: { by: 'text', value: 'Submit order' } })
+  const sequence = check.commands.map(command => {
+    if (command.method === 'Input.dispatchMouseEvent') return command.params.type
+    if (command.method === 'Runtime.evaluate' && String(command.params?.expression).includes('__dsh_agent_cursor__')) return 'cursor'
+    if (command.method === 'Runtime.evaluate' && String(command.params?.expression).includes('scrollIntoView')) return 'locate'
+    // Probe bookkeeping is input metadata, not page feedback; ordering matters among the
+    // locate/cursor/mouse steps themselves.
+    if (command.method === 'Runtime.evaluate' && String(command.params?.expression).includes('__dshProbe')) return undefined
+    return command.method
+  }).filter(step => step !== undefined)
+  assert.deepEqual(sequence, ['locate', 'cursor', 'mouseMoved', 'mousePressed', 'mouseReleased'],
+    'cursor paint must settle before mouse events so it never interleaves between move and press')
+  const locateExpr = String(check.commands[0].params.expression)
+  assert.match(locateExpr, /requestAnimationFrame/, 'click waits for compositor frames after scrolling')
+  assert.match(locateExpr, /frameElement/, 'click converts same-origin iframe rects to top-viewport coordinates')
 })

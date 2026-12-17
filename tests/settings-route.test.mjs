@@ -8,7 +8,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-const { sameOrigin } = await import('../lib/browser-electron/settings-route.js')
+const { sameOrigin } = await import('../lib/host/origin-admission.js')
 
 /** A request as `sameOrigin` sees it: only the headers matter. */
 const request = (headers) => ({ headers })
@@ -34,6 +34,11 @@ test('a read without an Origin is let through: inspection, not mutation', () => 
   assert.equal(sameOrigin(request({ host: '127.0.0.1:3080' }), false), true)
   // And the default argument is the readable side, so an omitted `writing` cannot open a write.
   assert.equal(sameOrigin(request({ host: '127.0.0.1:3080' })), true)
+})
+
+test('explicit cross-site fetch metadata is refused even when Origin is absent', () => {
+  assert.equal(sameOrigin(request({ host: '127.0.0.1:3080', 'sec-fetch-site': 'cross-site' }), false), false)
+  assert.equal(sameOrigin(request({ host: '127.0.0.1:3080', 'sec-fetch-site': 'same-site' }), false), false)
 })
 
 test('an Origin naming a different host is refused, in both directions', () => {
@@ -80,6 +85,13 @@ test('the desktop shell can write: its origin is dsh-app:// and it reads as cros
   assert.equal(sameOrigin(request({ host: desktop.host, origin: 'dsh-app://app' }), true), true)
   // An opaque or absent origin in that scheme is still not the panel.
   assert.equal(sameOrigin(request({ ...desktop, origin: 'null' }), true), false)
+})
+
+test('the electron-rs shell can write from its loopback pseudo-hosts', () => {
+  for (const origin of ['http://tauri.localhost', 'http://ipc.localhost']) {
+    assert.equal(sameOrigin(request({ host: '127.0.0.1:65360', origin, 'sec-fetch-site': 'same-origin' }), true), true, origin)
+  }
+  assert.equal(sameOrigin(request({ host: '127.0.0.1:65360', referer: 'http://tauri.localhost/settings', 'sec-fetch-site': 'same-origin' }), true), true)
 })
 
 test('accepting the shell scheme does not open the route to anything else', () => {

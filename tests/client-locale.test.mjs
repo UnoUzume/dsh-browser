@@ -1,40 +1,36 @@
-// Every label the settings panel renders must exist in BOTH locales.
+// Every label the settings panel renders must exist in every locale.
 //
 // A missing key does not fail loudly: the panel renders the key itself ("actions.allowExecute")
 // and every test stays green, which is how three dead settings shipped before. This walks the
-// bundle's own calls and checks them against both locale tables.
+// bundle's own calls and checks them against every locale table.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { bundledModules } from './helpers/client-build.mjs'
 
-const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+// Both halves come from the shipped bundle: the locale tables as inlined there, and the panel's own
+// compiled code, so a label the bundler dropped or renamed is caught too.
+const localeNames = ['zh', 'en', 'ja', 'es', 'fr', 'de', 'ru', 'pt']
+const sourceLocales = Object.fromEntries(await Promise.all(localeNames.map(async locale => [
+  locale,
+  (await import(`../assets/browser-panel-locales/${locale}.mjs`))[locale],
+])))
 
-const ZH_START = source.indexOf('const zh = {')
-const EN_START = source.indexOf('const en = {')
-// The English table ends where the panel's code begins. Slicing to the end of the file instead
-// pulled that code in, and its own `key: "…"` lines read as locale keys.
-//
-// Anchored on a function declaration rather than on a comment: the comment above it was rewritten
-// once and this extractor reported "both locale tables are absent", which is a confusing way to say
-// "the anchor moved".
-const EN_END = source.indexOf('async function callSettings')
-assert.ok(ZH_START !== -1 && EN_START !== -1 && EN_END !== -1 && EN_START > ZH_START, 'both locale tables are present')
+const modules = bundledModules()
+const localeModules = new Map([...modules.keys()]
+  .filter(path => path.startsWith('assets/browser-panel-locales/'))
+  .map(path => [path.replace('assets/browser-panel-locales/', '').replace('.mjs', ''), modules.get(path)]))
+const source = ['src/client/settings/panel-controls-ui.ts', 'src/client/settings/panel-sections-ui.ts', 'src/client/settings/panel-root-ui.ts', 'src/client/settings/panel.ts']
+  .map(path => modules.get(path) ?? '').join('\n')
 
-const zhBlock = source.slice(ZH_START, EN_START)
-const enBlock = source.slice(EN_START, EN_END)
+assert.equal(localeModules.size, 8, 'all settings-panel locale modules are inlined')
 
 /**
- * The keys a locale table declares.
- *
- * Both spellings matter: dotted keys are written quoted (`"history.title":`) while the
- * single-word ones are bare (`nav: "Browser"`). Matching only the quoted form silently
- * missed seven labels — including `lead` and `saved`, which the panel does render — and
- * would have made the "same keys in both languages" check pass on two tables that had
- * been read wrong in the same way.
+ * The keys a locale table declares. Values are string literals; dotted keys are quoted while
+ * single-word keys may be bare, so both spellings count.
  */
 function declaredKeys(block) {
   const keys = new Set()
-  for (const match of block.matchAll(/^\s*(?:"([A-Za-z][\w.]*)"|([A-Za-z]\w*)):\s*"/gm)) {
+  for (const match of block.matchAll(/^\s*(?:"([A-Za-z][\w.]*)"|([A-Za-z]\w*)):\s*(?:"|[A-Za-z_$])/gm)) {
     keys.add(match[1] ?? match[2])
   }
   return keys
@@ -49,6 +45,7 @@ function renderedKeys() {
   const keys = new Set()
   const patterns = [
     /\bt\("([^"]+)"\)/g,
+    /\btt\("([^"]+)"\)/g,
     /\b(?:labelKey|hintKey|titleKey): "([^"]+)"/g,
     /\bsection\("([^"]+)"/g,
   ]
@@ -66,19 +63,39 @@ test('the panel renders a real set of labels', () => {
   assert.ok(rendered.has('settings.advanced'), 'including the advanced settings label')
 })
 
-test('every label the panel renders exists in both locales', () => {
-  const zh = declaredKeys(zhBlock)
-  const en = declaredKeys(enBlock)
+test('every label the panel renders exists in every locale', () => {
   const missing = []
-  for (const key of renderedKeys()) {
-    if (!zh.has(key)) missing.push(`zh:${key}`)
-    if (!en.has(key)) missing.push(`en:${key}`)
+  for (const [locale, code] of localeModules) {
+    const declared = declaredKeys(code)
+    for (const key of renderedKeys()) {
+      if (!declared.has(key)) missing.push(`${locale}:${key}`)
+    }
   }
   assert.deepEqual(missing, [], 'the panel would render these keys instead of a label')
 })
 
-test('the two locales declare exactly the same keys', () => {
-  const zh = [...declaredKeys(zhBlock)].sort()
-  const en = [...declaredKeys(enBlock)].sort()
-  assert.deepEqual(en, zh, 'a key present in one language only is a label missing for half the users')
+test('all locales declare exactly the same keys', () => {
+  const expected = [...declaredKeys(localeModules.get('en'))].sort()
+  for (const [locale, code] of localeModules) {
+    assert.deepEqual([...declaredKeys(code)].sort(), expected, `${locale} has missing or extra keys`)
+  }
+})
+
+test('locale values preserve placeholders, fixed product names, and non-empty copy', () => {
+  const fixedTokens = ['Chrome', 'Edge', 'Electron', 'CDP', 'DSH']
+  const failures = []
+  for (const [key, english] of Object.entries(sourceLocales.en)) {
+    const placeholders = [...english.matchAll(/\{[^{}]+\}/gu)].map(match => match[0]).sort()
+    for (const locale of localeNames) {
+      const value = sourceLocales[locale][key]
+      if (typeof value !== 'string' || value.trim() === '') failures.push(`${locale}:${key} is empty`)
+      if (typeof value !== 'string') continue
+      const actual = [...value.matchAll(/\{[^{}]+\}/gu)].map(match => match[0]).sort()
+      if (JSON.stringify(actual) !== JSON.stringify(placeholders)) failures.push(`${locale}:${key} placeholders ${actual.join(',') || 'none'} != ${placeholders.join(',') || 'none'}`)
+      for (const token of fixedTokens) {
+        if (english.includes(token) && !value.includes(token)) failures.push(`${locale}:${key} does not preserve ${token}`)
+      }
+    }
+  }
+  assert.deepEqual(failures, [])
 })

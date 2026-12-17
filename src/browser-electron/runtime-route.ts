@@ -1,3 +1,4 @@
+import { RUNTIME_STATUS_ROUTE, RUNTIME_PROVISION_ROUTE } from '../../assets/browser-policy.mjs'
 /**
  * The readiness endpoints the settings panel reads.
  *
@@ -10,13 +11,14 @@
  * @module dsh-browser/browser-electron/runtime-route
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { ProvisionSnapshot } from './electron-provision.js'
-import { replyJson } from './json-reply.js'
-import { sameOrigin } from './settings-route.js'
-import type { RuntimeStatusReport } from './runtime-status.js'
+import type { ProvisionSnapshot } from './electron-provision.ts'
+import { isDirectLoopback } from '../host/authenticated-route.ts'
+import { replyJson } from '../host/json-reply.ts'
+import { sameOrigin } from '../host/origin-admission.ts'
+import type { RuntimeStatusReport } from './runtime-status.ts'
 
 /** Where the panel reads readiness. */
-export const RUNTIME_STATUS_ROUTE = '/dsh-builtin-browser/runtime-status'
+export { RUNTIME_STATUS_ROUTE }
 
 /**
  * Where the panel asks for the bundled runtime.
@@ -26,12 +28,12 @@ export const RUNTIME_STATUS_ROUTE = '/dsh-builtin-browser/runtime-status'
  * would time out in the browser long before a slow network finished, and would hold a connection
  * open for something the panel can poll instead.
  */
-export const RUNTIME_PROVISION_ROUTE = '/dsh-builtin-browser/runtime-provision'
+export { RUNTIME_PROVISION_ROUTE }
 
 /** What both handlers need. */
 export interface RuntimeRouteDeps {
   /** The current report; a cheap read, never a spawn. */
-  readonly report: () => RuntimeStatusReport
+  readonly report: () => RuntimeStatusReport | Promise<RuntimeStatusReport>
   /**
    * Start (or join) a provision and return the state it is in now.
    *
@@ -60,8 +62,30 @@ export async function handleRuntimeStatus(
     replyJson(response, 403, { error: 'not-same-origin' })
     return
   }
-  replyJson(response, 200, { ok: true, runtime: deps.report() })
+  replyJson(response, 200, { ok: true, runtime: await deps.report() })
 }
+
+/**
+ * Refresh a preferred extension carrier's live status without holding the request.
+ *
+ * A status refresh connects to the extension's native relay — a stale relay after a suspended
+ * worker or a dead host can hold a pipe connect for several seconds — and this route's contract is
+ * "a cheap read". Waiting on it made the readiness panel sit at "Checking…" for ~10 s exactly when
+ * the carrier was least healthy. The returned promise lets the caller flag the refresh in the
+ * report so the panel polls while it runs instead of reading a stale answer forever.
+ * @param carrier - the adopted carrier when it is the preferred (extension) one.
+ * @returns the refresh's promise, so an in-flight read can report that newer state is coming.
+ */
+export function kickStatusRefresh(carrier: { refreshStatus(): Promise<void> } | undefined): Promise<void> | undefined {
+  return carrier?.refreshStatus().catch(() => {})
+}
+
+/**
+ * Smallest gap between carrier refresh kicks. A dead relay fails each refresh after several
+ * seconds; without a gap an open panel's poll would chain a pipe-connect attempt into the next
+ * poll forever, and the pending flag would keep the panel polling at 2 s intervals until closed.
+ */
+export const CARRIER_REFRESH_MIN_INTERVAL_MS = 30_000
 
 /**
  * Start (or join) a provision, then answer with the state it is in.
@@ -87,6 +111,10 @@ export async function handleRuntimeProvision(
     replyJson(response, 403, { error: 'not-same-origin' })
     return
   }
+  if (!isDirectLoopback(request)) {
+    replyJson(response, 403, { error: 'local-request-required' })
+    return
+  }
   let snapshot: ProvisionSnapshot
   try {
     snapshot = deps.provision()
@@ -95,10 +123,10 @@ export async function handleRuntimeProvision(
     // an answer it can render, rather than a dropped connection it cannot tell from a hang.
     replyJson(response, 200, {
       ok: true,
-      runtime: deps.report(),
+      runtime: await deps.report(),
       provisionError: String(error),
     })
     return
   }
-  replyJson(response, 200, { ok: true, runtime: deps.report(), provision: snapshot })
+  replyJson(response, 200, { ok: true, runtime: await deps.report(), provision: snapshot })
 }
