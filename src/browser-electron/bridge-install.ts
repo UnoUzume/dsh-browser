@@ -58,6 +58,8 @@ export interface BridgeActionResult {
   readonly restarted?: boolean
   readonly pid?: number
   readonly hostPatch?: HostPatchResult
+  /** NEXT can use the guarded legacy bridge when the optional official host patch does not match. */
+  readonly legacyBridge?: boolean
 }
 
 export async function runBridgeReinstall(deps: {
@@ -82,6 +84,7 @@ export interface BridgeActionCompletion {
   readonly error?: string
   readonly completedAt: string
   readonly hostPatch?: HostPatchResult
+  readonly legacyBridge?: boolean
 }
 
 /** Read-only startup verification, with a private endpoint path available to isolated tests. */
@@ -281,7 +284,8 @@ export async function runBridgeAction(
     const output = [installerOutput, await recordedOutput(), final.error].filter(Boolean).join('\n')
     return { ok: final.ok, code: final.code, output: tail(output), command: printable, resultFile, logFile,
       restarted: final.restarted, ...final.pid === undefined ? {} : { pid: final.pid },
-      ...final.hostPatch === undefined ? {} : { hostPatch: final.hostPatch } }
+      ...final.hostPatch === undefined ? {} : { hostPatch: final.hostPatch },
+      ...final.legacyBridge === undefined ? {} : { legacyBridge: final.legacyBridge } }
   } catch (error) {
     return { ok: false, code: null,
       output: tail([installerOutput, await recordedOutput(), String(error)].filter(Boolean).join('\n')),

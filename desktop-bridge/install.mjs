@@ -451,6 +451,7 @@ const HOST_CLI_MARKER = 'dsh-builtin-browser: recognize an unpacked `app` direct
 
 let targetWasClosed = false
 let hostPatch
+let legacyBridge = false
 const resultFile = process.env.DSH_BRIDGE_ACTION_RESULT_FILE
 const installErrors = []
 if (resultFile !== undefined) {
@@ -479,6 +480,7 @@ process.once('exit', code => {
       ...installErrors.length === 0 ? {} : { error: installErrors.join('\n').slice(-2400) },
       completedAt: new Date().toISOString(),
       ...hostPatch === undefined ? {} : { hostPatch },
+      ...legacyBridge ? { legacyBridge: true } : {},
     }
     try {
       const temporary = `${resultFile}.${process.pid}.tmp`
@@ -1254,7 +1256,7 @@ if (packedLayout) {
 
 const current = readFileSync(mainPath, 'utf8')
 validateBridgeLoaderBaseline()
-const hostTargets = [appDir, join(appDir, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-client-ui-sidebar-right')]
+const hostTargets = [appDir, join(appDir, ...(identity.packageName === 'dsh-desktop-next' ? ['node_modules'] : ['dsh', 'node_modules']), '@deepseek-ai', 'dsh-client-ui-sidebar-right')]
 hostPatch = applyHostPatch(hostTargets, {
   fs: archiveFs,
 })
@@ -1287,6 +1289,7 @@ if (insertAt === -1) {
 }
 const patched = `${current.slice(0, insertAt)}${SNIPPET}${current.slice(insertAt)}`
 writeFileSync(mainPath, patched)
+legacyBridge = true
 
 installBridgeLoader()
 console.log(`installed bridge into ${appDir}`)

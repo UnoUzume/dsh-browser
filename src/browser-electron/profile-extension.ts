@@ -5,7 +5,8 @@ import { readFile, access, stat } from 'node:fs/promises'
 import { join, resolve, isAbsolute } from 'node:path'
 import type { BridgeAction, BridgeActionResult } from './bridge-install.ts'
 import { BridgeConnection } from './bridge-connection.ts'
-import { desktopPaths, readAsarFile } from './desktop-identity.ts'
+import { desktopPaths, readAsarFile, readDesktopIdentity } from './desktop-identity.ts'
+import { dshHome } from '../host/paths.ts'
 import { runProfileCommand } from './profile-command.ts'
 
 export const MAIN_EXTENSION_UNSUPPORTED = 'DESKTOP_MAIN_EXTENSION_UNSUPPORTED'
@@ -57,9 +58,15 @@ export async function profileDependencySpec(home: string): Promise<string> {
   return dependency
 }
 
-export async function profileRuntimeDirectory(root: string): Promise<string> {
-  const directory = join(desktopPaths(root).resources, 'runtime')
-  const pnpm = join(directory, 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs')
+function nextDesktop(root: string): boolean {
+  const identity = readDesktopIdentity(root)
+  return identity.ok && identity.packageName === 'dsh-desktop-next'
+}
+
+export async function profileRuntimeDirectory(root: string, home = dshHome()): Promise<string> {
+  const next = nextDesktop(root)
+  const directory = next ? join(home, 'dsh-runtimes', 'dsh-next-primary-runtime') : join(desktopPaths(root).resources, 'runtime')
+  const pnpm = join(directory, ...(next ? [] : ['primary-runtime']), 'dependencies', 'pnpm', 'bin', 'pnpm.mjs')
   try {
     await access(pnpm, constants.R_OK)
     if (!(await stat(pnpm)).isFile()) throw new Error('Not a regular file')
@@ -69,13 +76,20 @@ export async function profileRuntimeDirectory(root: string): Promise<string> {
   return directory
 }
 
+async function profilePnpmPath(root: string, home: string): Promise<string> {
+  const directory = await profileRuntimeDirectory(root, home)
+  return join(directory, ...(nextDesktop(root) ? [] : ['primary-runtime']), 'dependencies', 'pnpm', 'bin', 'pnpm.mjs')
+}
+
 export async function profileExtensionCommand(action: BridgeAction, root: string, home: string, capturedSpec?: string): Promise<readonly string[]> {
   if (!isAbsolute(root) || !isAbsolute(home)) throw new Error('invalid Desktop profile location')
   const profile = join(home, 'profiles', 'desktop')
   const dependency = action === 'install' ? capturedSpec ?? await profileDependencySpec(home) : undefined
   if (action === 'install' && (typeof dependency !== 'string' || dependency.trim() === '')) throw new Error('REINSTALL_DEPENDENCY_MISSING')
   const resources = desktopPaths(root).resources
-  const entry = 'dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
+  const entry = nextDesktop(root)
+    ? 'node_modules/@deepseek-ai/dsh/lib/bin.js'
+    : 'dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
   const archive = join(resources, 'app.asar')
   let cli = join(archive, entry)
   if (readAsarFile(archive, entry) === undefined) {
@@ -94,10 +108,12 @@ export async function profileExtensionCommand(action: BridgeAction, root: string
 export async function repairProfileExtension(action: BridgeAction, root: string, home: string, run: (
   command: string, argv: readonly string[], environment: NodeJS.ProcessEnv, timeout?: number,
 ) => Promise<{ code: number; output: string }>, capturedSpec?: string): Promise<BridgeActionResult> {
-  const support = await profileRuntimeDirectory(root)
+  const support = await profileRuntimeDirectory(root, home)
   const invocation = await profileExtensionCommand(action, root, home, capturedSpec)
   const packedCli = invocation[0].replaceAll('\\', '/').includes('/app.asar/')
-  const script = `process.env.ELECTRON_NO_ASAR = '1'; import { dirname, resolve } from 'node:path'; import { pathToFileURL } from 'node:url'; const { runDesktopCli } = await import(pathToFileURL(process.argv[1]).href); const support = ${JSON.stringify(support)}; await (runDesktopCli.length >= 2 ? runDesktopCli(resolve(dirname(process.argv[1]), '../../../..'), support) : runDesktopCli(support));`
+  const next = nextDesktop(root)
+  const pnpm = await profilePnpmPath(root, home)
+  const script = `process.env.ELECTRON_NO_ASAR = '1'; import { dirname, resolve } from 'node:path'; import { pathToFileURL } from 'node:url'; const cli = await import(pathToFileURL(process.argv[1]).href); const support = ${JSON.stringify(support)}; if (typeof cli.runDesktopCli === 'function') await (cli.runDesktopCli.length >= 2 ? cli.runDesktopCli(resolve(dirname(process.argv[1]), '../../../..'), support) : cli.runDesktopCli(support)); else if (${JSON.stringify(next)} && typeof cli.runCli === 'function') await cli.runCli({ manageDesktopProfile: true, packageManager: { command: process.execPath, args: ['--expose-internals', ${JSON.stringify(pnpm)}] } }); else throw new Error('The Desktop plugin CLI is unavailable');`
   const argv = ['--expose-internals', '--input-type=module', '--eval', script, '--', ...invocation]
   const command = desktopPaths(root).executable
   const environment = profileEnvironment(home, packedCli)
@@ -122,8 +138,8 @@ function profileEnvironment(home: string, packedCli = false): NodeJS.ProcessEnv 
 
 /** Best-effort reconciliation after the checkpoint has restored the profile files and plugin. */
 export async function reconcileProfile(root: string, home: string, run: typeof runProfileCommand = runProfileCommand): Promise<void> {
-  const runtime = await profileRuntimeDirectory(root)
-  const result = await run(desktopPaths(root).executable, ['--expose-internals', join(runtime, 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs'),
+  const pnpm = await profilePnpmPath(root, home)
+  const result = await run(desktopPaths(root).executable, ['--expose-internals', pnpm,
     '--dir', join(home, 'profiles', 'desktop'), 'install', '--frozen-lockfile', '--ignore-scripts', '--config.auto-install-peers=false'], profileEnvironment(home), 300_000)
   if (result.code !== 0) throw new Error(`REINSTALL_RECONCILE_FAILED: ${result.output}`)
 }

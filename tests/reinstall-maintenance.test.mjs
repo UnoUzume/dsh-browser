@@ -16,7 +16,7 @@ import { hostPatchFixture } from './helpers/host-patch-fixture.mjs'
 import { writeAsar } from './fake-asar.mjs'
 import { createInstallerSandbox } from './helpers/installer-sandbox.mjs'
 
-function fixture(t, parent = tmpdir(), bundle = false) {
+function fixture(t, parent = tmpdir(), bundle = false, next = false) {
   const directory = mkdtempSync(join(parent, 'reinstall-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const root = join(directory, bundle ? 'Desktop.app' : 'desktop'), home = join(directory, 'home')
@@ -24,16 +24,21 @@ function fixture(t, parent = tmpdir(), bundle = false) {
   if (bundle) {
     mkdirSync(join(root, 'Contents/MacOS'), { recursive: true })
     writeFileSync(join(root, 'Contents/Info.plist'), '<plist/>')
-    writeFileSync(join(root, 'Contents/MacOS/DeepSeek Harness'), '')
+    writeFileSync(join(root, 'Contents/MacOS', next ? 'DSH NEXT' : 'DeepSeek Harness'), '')
   }
-  const sidebar = join(app, 'dsh/node_modules/@deepseek-ai/dsh-client-ui-sidebar-right')
+  const sidebarBase = next ? 'node_modules/@deepseek-ai/dsh-client-ui-sidebar-right' : 'dsh/node_modules/@deepseek-ai/dsh-client-ui-sidebar-right'
+  const cli = next ? 'node_modules/@deepseek-ai/dsh/lib/bin.js' : 'dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
+  const release = next ? 'v030-rc2' : 'rc3'
+  const sidebar = join(app, sidebarBase)
   const files = {
-    'package.json': JSON.stringify({ name: '@deepseek-ai/dsh-desktop', version: '0.2.2-rc.3', main: 'lib/main.js' }),
-    'lib/main.js': hostPatchFixture('main', 'before'),
-    'lib/preload-app.cjs': hostPatchFixture('preload', 'before'),
-    'dsh/node_modules/@deepseek-ai/dsh-client-ui-sidebar-right/package.json': JSON.stringify({ name: '@deepseek-ai/dsh-client-ui-sidebar-right', version: '0.2.2-rc.3' }),
-    'dsh/node_modules/@deepseek-ai/dsh-client-ui-sidebar-right/lib/client.js': hostPatchFixture('client', 'before'),
-    'dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js': 'trusted CLI',
+    'package.json': JSON.stringify(next
+      ? { name: 'dsh-desktop-next', version: '2.0.28-next', main: 'lib/main.js', dependencies: { '@deepseek-ai/dsh': '0.3.0-rc.2' } }
+      : { name: '@deepseek-ai/dsh-desktop', version: '0.2.2-rc.3', main: 'lib/main.js' }),
+    'lib/main.js': hostPatchFixture('main', 'before', release) + (next ? '\n// NEXT shell build\n' : ''),
+    'lib/preload-app.cjs': hostPatchFixture('preload', 'before', release),
+    [`${sidebarBase}/package.json`]: JSON.stringify({ name: '@deepseek-ai/dsh-client-ui-sidebar-right', version: next ? '0.3.0-rc.2' : '0.2.2-rc.3' }),
+    [`${sidebarBase}/lib/client.js`]: hostPatchFixture('client', 'before', release),
+    [cli]: next ? 'export async function runCli() {}' : 'trusted CLI',
   }
   for (const [path, content] of Object.entries(files)) { mkdirSync(dirname(join(app, path)), { recursive: true }); writeFileSync(join(app, path), content) }
   const manifest = join(home, 'profiles/desktop/package.json')
@@ -41,10 +46,28 @@ function fixture(t, parent = tmpdir(), bundle = false) {
   const spec = 'file:../../plugin.tgz'
   writeFileSync(join(home, 'plugin.tgz'), 'preserved dependency archive')
   writeFileSync(manifest, JSON.stringify({ dependencies: { 'dsh-builtin-browser': spec, other: '^1' } }))
-  const pnpm = join(resources, 'runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs')
+  const pnpm = next ? join(home, 'dsh-runtimes/dsh-next-primary-runtime/dependencies/pnpm/bin/pnpm.mjs')
+    : join(resources, 'runtime/primary-runtime/dependencies/pnpm/bin/pnpm.mjs')
   mkdirSync(dirname(pnpm), { recursive: true }); writeFileSync(pnpm, 'bundled pnpm')
-  return { directory, root, home, resources, app, sidebar, files, manifest, spec, packages: [app, sidebar] }
+  return { directory, root, home, resources, app, sidebar, files, manifest, spec, packages: [app, sidebar], pnpm }
 }
+
+test('NEXT uses its embedded runtime version, external pnpm and guarded legacy bridge', async t => {
+  const f = fixture(t, tmpdir(), true, true)
+  const inspected = inspectReinstallHost(f.root)
+  assert.equal(inspected.status, 'anchors mismatch')
+  assert.equal(inspected.reason, 'pristine main.js hash mismatch')
+  assert.equal(await preflightReinstall(f.root, f.home), f.spec)
+  assert.equal((await profileExtensionCommand('install', f.root, f.home))[0], join(f.app, 'node_modules/@deepseek-ai/dsh/lib/bin.js'))
+  const result = await repairProfileExtension('install', f.root, f.home, async (command, argv) => {
+    assert.equal(command, join(f.root, 'Contents/MacOS/DSH NEXT'))
+    const script = argv[3]
+    assert.match(script, /manageDesktopProfile: true/)
+    assert.ok(script.includes(f.pnpm), 'the external NEXT pnpm is passed to runCli')
+    return { code: 0, output: '' }
+  })
+  assert.equal(result.ok, true)
+})
 
 for (const packed of [false, true]) test(`macOS ${packed ? 'packed' : 'unpacked'} reinstall uses bundle resources and executable`, async t => {
   const f = fixture(t, tmpdir(), true)
@@ -323,4 +346,19 @@ test('only verified absence with the exact no-op revert verdict is accepted, nev
   rejected.operations.revert = async () => ({ ...answer('EACCES'), ok: false, code: 1 })
   await assert.rejects(runReinstallTransaction(rejected.operations), /REINSTALL_REVERT_FAILED/)
   assert.deepEqual(rejected.calls, [])
+})
+
+test('NEXT legacy acceptance requires evidence that the bridge actually appeared', async () => {
+  const accepted = steps({ absent: true })
+  let hostAbsent = true
+  accepted.operations.hostAbsent = () => hostAbsent
+  accepted.operations.apply = async () => {
+    hostAbsent = false
+    return { ...answer('legacy', { status: 'anchors mismatch', reason: 'pristine main.js hash mismatch' }), legacyBridge: true }
+  }
+  assert.equal((await runReinstallTransaction(accepted.operations)).ok, true)
+
+  const rejected = steps({ absent: true })
+  rejected.operations.apply = async () => ({ ...answer('missing', { status: 'anchors mismatch' }), legacyBridge: true })
+  await assert.rejects(runReinstallTransaction(rejected.operations), /REINSTALL_APPLY_FAILED/)
 })

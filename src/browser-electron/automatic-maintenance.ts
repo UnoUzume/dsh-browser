@@ -74,7 +74,9 @@ function archiveExists(path: string): boolean {
 
 function patchDirectories(root: string): string[] {
   const app = join(desktopPaths(root).resources, 'app')
-  return [app, join(app, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-client-ui-sidebar-right')]
+  const identity = readDesktopIdentity(root)
+  const parent = identity.ok && identity.packageName === 'dsh-desktop-next' ? ['node_modules'] : ['dsh', 'node_modules']
+  return [app, join(app, ...parent, '@deepseek-ai', 'dsh-client-ui-sidebar-right')]
 }
 
 function validateCliBackup(path: string, kind: 'host' | 'shim'): void {
@@ -158,8 +160,15 @@ export async function preflightReinstall(root: string, home: string): Promise<st
   }
   await inspectProfileResidue(home)
   const status = inspectReinstallHost(root)
-  if (status.status !== 'absent' && status.status !== 'applied') throw new ReinstallPreflightError('REINSTALL_HOST_CONFLICT', status.reason ?? status.status)
-  const cli = 'dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
+  const identity = readDesktopIdentity(root)
+  const nextLegacy = identity.ok && identity.packageName === 'dsh-desktop-next'
+    && status.status === 'anchors mismatch' && status.reason === 'pristine main.js hash mismatch'
+  if (!nextLegacy && status.status !== 'absent' && status.status !== 'applied') {
+    throw new ReinstallPreflightError('REINSTALL_HOST_CONFLICT', status.reason ?? status.status)
+  }
+  const cli = identity.ok && identity.packageName === 'dsh-desktop-next'
+    ? 'node_modules/@deepseek-ai/dsh/lib/bin.js'
+    : 'dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js'
   const archive = join(desktopPaths(root).resources, 'app.asar')
   if (status.status === 'applied' && (archiveExists(archive) || ![
     join(desktopPaths(root).resources, 'app', 'lib', 'main.js'), join(desktopPaths(root).resources, 'app', 'lib', 'preload-app.cjs'),
@@ -187,7 +196,7 @@ export async function preflightReinstall(root: string, home: string): Promise<st
       throw new ReinstallPreflightError('REINSTALL_BACKUP_CONFLICT', 'The preserved archive belongs to different Desktop bytes.')
     }
   }
-  await profileRuntimeDirectory(root)
+  await profileRuntimeDirectory(root, home)
   return dependency
 }
 
@@ -229,7 +238,8 @@ export async function runReinstallTransaction(steps: ReinstallSteps, action: 're
     return { ...reverted, output: [removed?.output, reverted.output].filter(Boolean).join('\n').slice(-20_000) }
   }
   const applied = await steps.apply()
-  if (!applied.ok || applied.hostPatch?.status !== 'applied') throw new Error(`REINSTALL_APPLY_FAILED: ${applied.output}`)
+  const ready = applied.hostPatch?.status === 'applied' || (applied.legacyBridge === true && !steps.hostAbsent())
+  if (!applied.ok || !ready) throw new Error(`REINSTALL_APPLY_FAILED: ${applied.output}`)
   const added = await steps.add()
   if (!added.ok) throw new Error(`REINSTALL_ADD_FAILED: ${added.output}`)
   return { ...added, hostPatch: applied.hostPatch, output: [removed?.output, reverted.output, applied.output, added.output].filter(Boolean).join('\n').slice(-20_000) }
